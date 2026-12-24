@@ -2867,10 +2867,12 @@
     camera.aspect = width / screenHeight;
     const portrait = camera.aspect < 0.82;
     camera.fov = getDrivingFieldOfView(portrait);
+    camera.zoom = touchLayout.matches ? 0.52 : 1;
     camera.updateProjectionMatrix();
     renderer.setSize(width, screenHeight, false);
   }
   new ResizeObserver(resizeGameViewport).observe(game);
+  touchLayout.addEventListener('change', resizeGameViewport);
   resizeGameViewport();
 
   /**
