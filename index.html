@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111523">
+<title>Moonline · Endless Traverse</title>
+<link rel="icon" type="image/x-icon" href="assets/moonline-favicon.ico?v=2">
+<link rel="stylesheet" href="moonline.css?v=2">
+</head>
+<body>
+<main id="game" tabindex="-1" aria-label="Moonline driving area">
+  <div class="wash"></div>
+  <div class="hud">
+    <header class="top">
+      <div>
+        <h1 aria-label="Moonline"><span class="wordmark" aria-hidden="true">Moon<span class="wordmark-accent">l<span class="wordmark-i">ı<span class="wordmark-pin"><svg class="wordmark-orbit" viewBox="0 0 240 72" preserveAspectRatio="none"><path d="M1 49 C66 19 142 4 195 5 C226 5 240 13 236 27"/></svg><span class="wordmark-star">✦</span></span></span>ne</span></span></h1>
+        <p class="credit">Developed by <a href="https://x.com/ashwinkshenoy" target="_blank" rel="noopener noreferrer">@ashwinkshenoy</a></p>
+      </div>
+      <div class="top-right">
+        <div class="audio-toggles" role="group" aria-label="Engine and music controls">
+          <button class="small" id="engine-sound" type="button" aria-pressed="false" aria-label="Mute engine sound">Engine on</button>
+          <button class="small" id="music-sound" type="button" aria-pressed="false" aria-label="Mute music">Music on</button>
+        </div>
+        <div class="game-buttons">
+          <button class="small icon-button" id="sound" aria-pressed="false" aria-label="Mute sound" aria-keyshortcuts="M" title="Sound"><svg class="ui-icon sound-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4V5z" fill="currentColor"/><path class="sound-waves" d="M15 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/><path class="sound-cross" d="m15 9 6 6m0-6-6 6"/></svg></button>
+          <button class="small icon-button" id="view" type="button" aria-label="Switch to chase view" aria-keyshortcuts="C" title="Switch to chase view"><svg class="ui-icon view-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.8-6 10-6 10 6 10 6-3.8 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.5"/></svg></button>
+          <button class="small icon-button" id="fullscreen" type="button" aria-label="Enter fullscreen" title="Enter fullscreen"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path class="enter-fullscreen" d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/><path class="exit-fullscreen" d="M4 9h5V4m6 0v5h5m0 6h-5v5m-6 0v-5H4"/></svg></button>
+          <button class="small icon-button" id="reset" aria-label="Restart" aria-keyshortcuts="R" title="Restart"><svg class="ui-icon reset-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M20 5v6h-6M20 11a8 8 0 1 0-1.8 7.2"/></svg></button>
+        </div>
+      </div>
+    </header>
+    <div class="lower">
+      <p id="status" role="status">Collect battery packs along the ridge.</p>
+      <div class="bottom">
+        <section class="dash" aria-label="Rover instruments">
+          <div class="instrument-list">
+            <div class="instrument battery-reading"><svg class="ui-icon battery-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="17" height="12" rx="2"/><path d="M21 10v4M6 9v6m4-6v6m4-6v6"/></svg><span class="label">Battery</span><span class="reading" id="charge">76%</span>
+              <div class="battery-meter" aria-hidden="true"><div id="battery-fill"></div></div>
+            </div>
+            <div class="instrument"><svg class="ui-icon speed-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4.3 19A9 9 0 1 1 19.7 19M4 12h2m12 0h2M7 6l1 2m8 0 1-2m-5 9 4-4"/><circle cx="11.7" cy="15.4" r="1.3" fill="currentColor"/></svg><span class="label">Speed</span><span class="reading"><span id="speed">0</span> <span class="unit">km/h</span></span></div>
+            <div class="instrument"><svg class="ui-icon pack-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="7.5" width="13" height="13" rx="2.5"/><path d="M9 7.5V6a3 3 0 0 1 6 0v1.5m-6 9h6m-6 4v-6a1.4 1.4 0 0 1 1.4-1.4h3.2a1.4 1.4 0 0 1 1.4 1.4v6M3 13v5m18-5v5"/></svg><span class="label">Packs</span><span class="reading" id="packs">0</span></div>
+          </div>
+          <div class="route-head"><span>Next pack <b id="next">72 m</b></span><span>Distance <b id="distance">0 m</b></span><span class="record">Best <b id="best-distance">0 m</b></span></div>
+          <div class="track" id="pack-progress" role="progressbar" aria-label="Progress to next pack" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="fill" id="progress"></div></div>
+        </section>
+        <div class="controls">
+          <button class="throttle" id="throttle" aria-keyshortcuts="Space ArrowUp"><span class="chevrons" aria-hidden="true">»</span> Hold to drive</button>
+          <span class="hint" id="drive-hint">Hold Space or touch to drive.<br>Release to coast.</span>
+        </div>
+      </div>
+    </div>
+  </div>
+  <section class="result" id="result" role="dialog" aria-modal="true" aria-labelledby="result-title" hidden>
+    <div class="result-card">
+      <header class="result-heading">
+        <span class="result-battery" aria-hidden="true">
+          <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="6" width="17" height="12" rx="2"/>
+            <path d="M22 10v4M6 9v6"/>
+          </svg>
+        </span>
+        <h2 id="result-title">Battery depleted</h2>
+      </header>
+      <dl class="result-stats">
+        <div class="result-stat result-distance">
+          <dt>Distance reached</dt>
+          <dd id="result-distance"></dd>
+        </div>
+        <div class="result-stat">
+          <dt>Best distance</dt>
+          <dd id="result-best-distance"></dd>
+        </div>
+        <div class="result-stat">
+          <dt>Battery packs collected</dt>
+          <dd id="result-pack-count"></dd>
+        </div>
+      </dl>
+      <button id="retry" class="retry" type="button">Drive again</button>
+      <p class="credit">Developed by <a href="https://x.com/ashwinkshenoy" target="_blank" rel="noopener noreferrer">@ashwinkshenoy</a></p>
+    </div>
+  </section>
+</main>
+<script src="vendor/three.min.js" defer></script>
+<script src="assets/moonline-assets.js" defer></script>
+<script src="vendor/three-gltf-loader.js" defer></script>
+<script src="assets/rover/moonline-rover-data.js?v=3" defer></script>
+<script src="assets/terrain/moonline-surface-data.js" defer></script>
+<script src="assets/battery/moonline-battery-data.js" defer></script>
+<script src="assets/meteor/moonline-meteor-data.js" defer></script>
+<script src="moonline.js?v=2" defer></script>
+</body>
+</html>
