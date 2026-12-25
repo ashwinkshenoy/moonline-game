@@ -280,39 +280,52 @@
   }
 
   /**
-   * Unlock Web Audio from user input and decode bundled audio on first use.
+   * Prepare the audio graph and decode the bundled sounds before the first gesture.
+   * @returns {boolean} Whether the audio graph is ready to resume.
    */
-  function initializeAudio() {
-    if (muted || audioFailed || !AudioEngine) return;
-    if (!audioContext) {
-      try {
-        audioContext = new AudioEngine();
-        masterGain = audioContext.createGain();
-        masterGain.gain.value = 0;
-        const compressor = audioContext.createDynamicsCompressor();
-        compressor.threshold.value = -11;
-        compressor.ratio.value = 4;
-        masterGain.connect(compressor);
-        compressor.connect(audioContext.destination);
-        for (const [name, encoded] of Object.entries(gameAssets.audio)) {
-          const bytes = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
-          audioContext.decodeAudioData(bytes.buffer).then((buffer) => {
-            clips.set(name, buffer);
-            if (name === 'motor') startAudioLoop(name, buffer, 145);
-            if (name === 'surface') startAudioLoop(name, buffer, 125);
-            if (name === 'music' || name === 'nightMusic') startAudioLoop(name, buffer, 32);
-          }).catch((error) => console.warn('Could not decode rover audio sample:', name, error));
-        }
-      } catch {
-        disableAudioControls();
-        return;
+  function prepareAudio() {
+    if (muted || audioFailed || !AudioEngine) return false;
+    if (audioContext) return true;
+    try {
+      audioContext = new AudioEngine();
+      masterGain = audioContext.createGain();
+      masterGain.gain.value = 0;
+      const compressor = audioContext.createDynamicsCompressor();
+      compressor.threshold.value = -11;
+      compressor.ratio.value = 4;
+      masterGain.connect(compressor);
+      compressor.connect(audioContext.destination);
+      audioContext.addEventListener('statechange', () => {
+        if (audioContext.state !== 'running') return;
+        applyMasterMute();
+        updateAudioMix();
+      });
+      for (const [name, encoded] of Object.entries(gameAssets.audio)) {
+        const bytes = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
+        audioContext.decodeAudioData(bytes.buffer).then((buffer) => {
+          clips.set(name, buffer);
+          if (name === 'motor') startAudioLoop(name, buffer, 145);
+          if (name === 'surface') startAudioLoop(name, buffer, 125);
+          if (name === 'music' || name === 'nightMusic') startAudioLoop(name, buffer, 32);
+          updateAudioMix();
+        }).catch((error) => console.warn('Could not decode rover audio sample:', name, error));
       }
+      return true;
+    } catch {
+      disableAudioControls();
+      return false;
     }
-    if (audioContext.state !== 'running') {
-      audioContext.resume().then(applyMasterMute).catch(() => {});
-    } else {
-      applyMasterMute();
-    }
+  }
+
+  function initializeAudio() {
+    if (document.hidden || !prepareAudio()) return;
+    if (audioContext.state !== 'running') audioContext.resume().catch(() => {});
+    else applyMasterMute();
+  }
+
+  /** @param {Event} event - The first tap or another playback-eligible gesture. */
+  function unlockAudioFromGesture(event) {
+    if (event.isTrusted && audioContext?.state !== 'running') initializeAudio();
   }
 
   /**
@@ -2914,13 +2927,18 @@
     return bounds.left + bounds.width * 0.5;
   }
 
+  // Touch activates Web Audio on release, even when pointer capture suppresses a click.
+  for (const type of ['pointerup', 'touchend', 'click']) {
+    window.addEventListener(type, unlockAudioFromGesture, { capture: true, passive: true });
+  }
+
   // Pointer and keyboard controls.
   game.addEventListener('pointerdown', (event) => {
     if (!running || state.result || drivePointers.has(event.pointerId) || event.button !== 0) return;
     const control = event.target instanceof Element ? event.target.closest('button, a') : null;
     if (control && !driveButtons.has(control)) return;
     event.preventDefault();
-    initializeAudio();
+    if (event.pointerType === 'mouse') initializeAudio();
     const splitScreen = event.pointerType === 'touch' || touchLayout.matches;
     const direction = driveButtons.get(control) ?? (splitScreen && event.clientX < getGameMidpointX() ? -1 : 1);
     drivePointers.set(event.pointerId, direction);
@@ -3498,6 +3516,9 @@
     requestAnimationFrame(animateFrame);
   }
   resetRun();
+  if (prepareAudio() && (audioContext.state === 'running' || navigator.userActivation?.hasBeenActive)) {
+    initializeAudio();
+  }
   loadBlenderRover();
   loadBlenderTerrain();
   loadBlenderBattery();
