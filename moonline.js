@@ -35,9 +35,10 @@
   const getGameElement = (id) => document.getElementById(id);
   const game = getGameElement('game');
   const throttle = getGameElement('throttle');
-  const driveHint = getGameElement('drive-hint');
+  const touchForward = getGameElement('touch-forward');
+  const touchReverse = getGameElement('touch-reverse');
+  const driveButtons = new Map([[throttle, 1], [touchForward, 1], [touchReverse, -1]]);
   let hasStarted = false;
-  let fullscreenOnRelease = false;
   const touchLayout = matchMedia('(pointer: coarse)');
   const viewButton = getGameElement('view');
   const fullscreenButton = getGameElement('fullscreen');
@@ -75,6 +76,7 @@
    */
   const getMissionSiteForChunk = (chunk) => missionSites.find((site) => Math.floor(site.x / chunkLength) === chunk);
   const apolloTrackDistance = 656;
+  const lowGravityBriefingDistance = missionSites.find((site) => site.kind === 'apollo').x + 65;
   const lightCycle = {
     firstDusk: 390, duration: 2900, southPoleApproach: 770, nightStart: 1090, dawnStart: 1570, dayStart: 2250
   };
@@ -114,7 +116,7 @@
    */
   function getBatteryPackDistance(index) {
     // The first stops are close together. Extra spacing approaches a fixed limit.
-    const extra = 44 * (index - 10 * (1 - Math.exp(-index / 10)));
+    const extra = 49 * (index - 10 * (1 - Math.exp(-index / 10)));
     return 72 + index * 91 + Math.round(extra + 9 * Math.sin(index * 2.399) + 5 * Math.sin(index * 0.87));
   }
   let activeChunk = null;
@@ -168,6 +170,29 @@
   });
   window.addEventListener('pagehide', () => saveDistanceRecord(true));
 
+  const tireSpinHapticPattern = [30, 24, 42, 28, 26];
+  let hapticsLockedUntil = 0;
+
+  /**
+   * Play a short vibration pattern. A meteor impact takes priority over tire spin.
+   * @param {number[]} pattern - Alternating vibration and pause durations in milliseconds.
+   * @param {boolean} [priority=false] - Whether to interrupt the current vibration.
+   */
+  function playHaptic(pattern, priority = false) {
+    if (reducedMotion || document.hidden || state.result || typeof navigator.vibrate !== 'function') return;
+    if (navigator.userActivation?.hasBeenActive === false) return;
+    const now = performance.now();
+    if (!priority && now < hapticsLockedUntil) return;
+    if (navigator.vibrate(pattern)) {
+      hapticsLockedUntil = now + pattern.reduce((duration, pulse) => duration + pulse, 0) + 75;
+    }
+  }
+
+  function stopHaptics() {
+    if (performance.now() < hapticsLockedUntil) navigator.vibrate(0);
+    hapticsLockedUntil = 0;
+  }
+
   // Sound preferences, playback, and suspension cues.
   const audioButton = getGameElement('sound');
   const layerControls = {
@@ -182,6 +207,7 @@
   let radioVoice = null;
   let radioCaption = '';
   let radioCaptionUntil = 0;
+  let lowGravityAfter = 0;
   let lastSouthPoleWarningCycle = -1;
   const heardMissionBriefings = new Set();
   const scienceMessages = {
@@ -322,12 +348,12 @@
   function updateAudioMix() {
     if (!audioContext || audioContext.state !== 'running') return;
     const speed = THREE.MathUtils.clamp(Math.abs(state.speed) / 16, 0, 1);
-    const motor = state.result || !running ? 0 : ride.motor;
+    const motor = state.result || !running ? 0 : Math.abs(ride.motor);
     const rolling = state.result || !running ? 0 : speed;
     const contact = Math.sqrt(ride.traction);
     const now = audioContext.currentTime;
     const motorLevel = 0.38 * Math.pow(motor, 0.82) + 0.023 * rolling * contact;
-    updateSoundLayer('motor', layerControls.motor.muted ? 0 : motorLevel * 0.30, now);
+    updateSoundLayer('motor', layerControls.motor.muted ? 0 : motorLevel * 0.27, now);
     updateSoundLayer('surface', 0.32 * Math.pow(rolling, 0.83) * contact, now);
     const musicLevel = state.result || !running ? 0.15 : 0.40 + 0.12 * rolling;
     const ducking = radioVoice ? 0.40 : 1;
@@ -335,7 +361,7 @@
     const nightMix = THREE.MathUtils.smoothstep(getPolarShadow(state.distance), 0.08, 0.92);
     const angle = nightMix * Math.PI / 2;
     updateSoundLayer('music', nightMix === 1 ? 0 : level * Math.cos(angle), now);
-    updateSoundLayer('nightMusic', level * Math.sin(angle), now);
+    updateSoundLayer('nightMusic', level * Math.sin(angle) * 1.4, now);
   }
 
   /**
@@ -413,6 +439,7 @@
     if (mission) {
       heardMissionBriefings.add(mission.kind);
       playRadioMessage(mission.kind + 'Briefing', mission.briefing, now);
+      if (mission.kind === 'apollo') lowGravityAfter = radioCaptionUntil + 2300;
       return;
     }
 
@@ -428,7 +455,7 @@
     if (apolloTracksCall === 'pending') {
       apolloTracksCall = 'played';
       playRadioMessage('apolloTracks', scienceMessages.apolloTracks, now);
-    } else if (gravityCall === 'pending') {
+    } else if (gravityCall === 'pending' && distance >= lowGravityBriefingDistance && now >= lowGravityAfter) {
       gravityCall = 'played';
       playRadioMessage('lowGravity', scienceMessages.lowGravity, now);
     }
@@ -494,8 +521,11 @@
   };
   const support = axlePositions.map(() => ({ force: 0, gap: 0, closingSpeed: 0, airtime: 0 }));
   let cameraHeight = 0;
-  const driveKeys = new Set();
-  let pointer = null;
+  const driveKeys = new Map();
+  const drivePointers = new Map();
+  const driveKeyDirections = { Space: 1, ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1 };
+  const wheelMotion = { direction: 0, shiftTime: 0, slip: 0, angle: 0 };
+  const antennaMotion = { angle: 0, velocity: 0 };
   let noticeUntil = 0;
   let depleted = false;
   let running = true;
@@ -504,7 +534,7 @@
   try {
     renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
   } catch {
-    throttle.disabled = true;
+    setDriveControlsDisabled(true);
     viewButton.disabled = true;
     getGameElement('reset').disabled = true;
     getGameElement('status').textContent = 'WebGL is unavailable. Open Moonline in a browser with hardware acceleration enabled.';
@@ -543,7 +573,6 @@
   const beamOrigin = new THREE.Vector3();
   const dayFog = new THREE.Color(0x8f99aa);
   const nightFog = new THREE.Color(0x111c36);
-  let lastShadow = -1;
   scene.add(sky, sun, sun.target, fill, fill.target, headbeam, headbeam.target, stationLight);
   for (const { light } of roverSideLights) scene.add(light);
   const saucerSearchlights = Array.from({ length: 2 }, () => {
@@ -569,8 +598,8 @@
    * @returns {number} Difficulty from 0 toward 1.
    */
   function getDifficultyAt(x) {
-    const range = Math.max(0, x - 130);
-    return range / (range + 920);
+    const range = Math.max(0, x - 160);
+    return range / (range + 1080);
   }
 
   /**
@@ -600,13 +629,13 @@
     const sector = Math.floor(x / craterSectorLength);
     if (sector === craterSector) return routeCrater;
     craterSector = sector;
+    const difficulty = getDifficultyAt((sector + 0.5) * craterSectorLength);
     if (sector === 0) {
       routeCrater = { x: 100, z: -1.7, entry: 15.5, exit: 14.5, width: 15.5, skew: 0.11, depth: 2.75, rim: 0.73 };
-    } else if (terrainCell(sector, 281) < 0.25) {
+    } else if (terrainCell(sector, 281) < 0.25 - 0.16 * difficulty) {
       routeCrater = null;
     } else {
       const center = sector * craterSectorLength + 54 + 60 * terrainCell(sector, 316);
-      const difficulty = getDifficultyAt(center);
       const entry = 11.5 + 16 * terrainCell(sector, 651) + 5 * difficulty;
       const exit = entry * (0.83 + 0.28 * terrainCell(sector, 438));
       const shorterRadius = Math.min(entry, exit);
@@ -616,8 +645,8 @@
         entry, exit,
         width: 11 + 13 * terrainCell(sector, 129),
         skew: 0.40 * (terrainCell(sector, 813) - 0.5),
-        depth: shorterRadius * (0.115 + 0.045 * terrainCell(sector, 209) + 0.048 * difficulty),
-        rim: shorterRadius * (0.025 + 0.028 * terrainCell(sector, 734))
+        depth: shorterRadius * (0.115 + 0.045 * terrainCell(sector, 209) + 0.073 * difficulty),
+        rim: shorterRadius * (0.025 + 0.028 * terrainCell(sector, 734) + 0.009 * difficulty)
       };
     }
     return routeCrater;
@@ -674,9 +703,9 @@
   function getTrailBaseHeight(x) {
     const range = getDifficultyAt(x);
     const startingHill = 0.29 * x * Math.exp(-Math.pow(x / 18, 2));
-    const relief = 10.2 * getReliefBand((x + 48) / 107, 91)
-      + (4.2 + 1.4 * range) * getReliefBand((x - 13) / 33, 134)
-      + (0.8 + 0.62 * range) * getReliefBand((x + 7) / 12.8, 415)
+    const relief = (10.2 + 4.8 * range) * getReliefBand((x + 48) / 107, 91)
+      + (4.2 + 3.3 * range) * getReliefBand((x - 13) / 33, 134)
+      + (0.8 + 0.98 * range) * getReliefBand((x + 7) / 12.8, 415)
       + 0.17 * getReliefBand(x / 4.7, 871);
     return startingHill + relief * THREE.MathUtils.smoothstep(Math.abs(x), 11, 48);
   }
@@ -876,6 +905,49 @@
   // Terrain materials and streamed scenery.
   const surfaceAssets = window.MOONLINE_LUNAR_SURFACE;
   const textureLoader = new THREE.TextureLoader();
+  // Sample Blender's equatorial panorama directly to keep the stars sharp.
+  const skyMaterial = new THREE.ShaderMaterial({
+    uniforms: { panorama: { value: null }, brightness: { value: 1 } },
+    side: THREE.BackSide,
+    depthTest: false,
+    depthWrite: false,
+    toneMapped: false,
+    vertexShader: `
+      varying vec3 skyDirection;
+      void main() {
+        skyDirection = position;
+        gl_Position = projectionMatrix * vec4(mat3(viewMatrix) * position, 1.0);
+        gl_Position.z = gl_Position.w;
+      }`,
+    fragmentShader: `
+      uniform sampler2D panorama;
+      uniform float brightness;
+      varying vec3 skyDirection;
+      #include <common>
+      void main() {
+        vec2 uv = equirectUv(normalize(skyDirection));
+        // The Blender render covers latitude -45° to +45°.
+        uv.y = uv.y * 2.0 - 0.5;
+        float coverage = smoothstep(0.0, 0.035, uv.y) * (1.0 - smoothstep(0.965, 1.0, uv.y));
+        vec3 color = mix(vec3(0.0013, 0.0018, 0.0042), texture2D(panorama, uv).rgb, coverage);
+        gl_FragColor = vec4(color * brightness, 1.0);
+        #include <colorspace_fragment>
+      }`
+  });
+  const skyDome = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 2), skyMaterial);
+  skyDome.name = 'Blender sky panorama';
+  skyDome.frustumCulled = false;
+  skyDome.visible = false;
+  skyDome.renderOrder = -1;
+  scene.add(skyDome);
+  if (gameAssets.skyPanorama) {
+    textureLoader.load(gameAssets.skyPanorama, (panorama) => {
+      panorama.colorSpace = THREE.SRGBColorSpace;
+      panorama.wrapS = THREE.RepeatWrapping;
+      skyMaterial.uniforms.panorama.value = panorama;
+      skyDome.visible = true;
+    });
+  }
   const soilTexture = textureLoader.load(surfaceAssets?.albedo || gameAssets.regolith);
   soilTexture.colorSpace = THREE.SRGBColorSpace;
   soilTexture.wrapS = soilTexture.wrapT = THREE.RepeatWrapping;
@@ -1210,12 +1282,25 @@
   haloMap.colorSpace = THREE.SRGBColorSpace;
   const haloMaterial = new THREE.SpriteMaterial({ map: haloMap, blending: THREE.AdditiveBlending,
     depthWrite: false, transparent: true, opacity: 0.65 });
-  for (const [x, y, z, size] of [[-0.986, 2.625, -0.696, 0.54], [-2.27, 0.627, -0.769, 0.40], [-2.27, 0.627, 0.769, 0.40]]) {
+  for (const z of [-0.769, 0.769]) {
     const lampHalo = new THREE.Sprite(haloMaterial);
-    lampHalo.position.set(x, y, z);
-    lampHalo.scale.setScalar(size);
+    lampHalo.position.set(-2.27, 0.627, z);
+    lampHalo.scale.setScalar(0.40);
     body.add(lampHalo);
   }
+
+  let antenna = new THREE.Group();
+  antenna.position.set(-0.889, 1.845, -0.678);
+  body.add(antenna);
+  addBox(backupBody, black, -0.889, 1.801, -0.678, 0.16, 0.105, 0.13);
+  const mastTip = new THREE.Vector3(-0.093, 0.720, -0.017);
+  const mast = addCylinder(antenna, brushed, mastTip.x / 2, mastTip.y / 2, mastTip.z / 2, 0.014, mastTip.length());
+  mast.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), mastTip.normalize());
+  addBeveledBox(antenna, amber, -0.097, 0.780, -0.018, 0.104, 0.145, 0.107, 0.034);
+  const antennaHalo = new THREE.Sprite(haloMaterial);
+  antennaHalo.position.set(-0.097, 0.780, -0.018);
+  antennaHalo.scale.setScalar(0.54);
+  antenna.add(antennaHalo);
 
   const wheels = [];
   const fallbackTire = new THREE.CylinderGeometry(wheelRadius, wheelRadius, 0.59, 44).rotateX(Math.PI / 2);
@@ -1303,13 +1388,17 @@
       const modelBody = parts.getObjectByName('RoverBody');
       const modelWheel = parts.getObjectByName('RoverWheel');
       const modelShock = parts.getObjectByName('RoverShock');
-      if (!modelBody || !modelWheel || !modelShock) {
+      const modelAntenna = parts.getObjectByName('RoverAntenna');
+      if (!modelBody || !modelWheel || !modelShock || !modelAntenna) {
         console.warn('The Blender rover is missing a required rig part.');
         return;
       }
       backupBody.removeFromParent();
       roofCargo.length = 0;
       mountBlenderPart(modelBody, body);
+      antenna.removeFromParent();
+      antenna = mountBlenderPart(modelAntenna, body);
+      antenna.add(antennaHalo);
       for (const name of ['RoofExpeditionPack', 'RoofEquipmentPouch']) {
         const bag = parts.getObjectByName(name);
         if (bag) registerRoofCargo(mountBlenderPart(bag, body));
@@ -1326,6 +1415,24 @@
       }
       game.dataset.roverModel = 'blender';
     }, (error) => console.warn('The Blender rover could not be loaded.', error));
+  }
+
+  /**
+   * Bend the antenna under acceleration and let it spring back after suspension jolts.
+   * @param {number} dt - Simulation step in seconds.
+   * @param {number} acceleration - Signed trail acceleration in meters per second squared.
+   * @param {number} verticalChange - Change in chassis vertical speed this step.
+   * @param {number} pitchChange - Change in chassis pitch speed this step.
+   */
+  function updateAntenna(dt, acceleration, verticalChange, pitchChange) {
+    if (reducedMotion) return;
+    const target = THREE.MathUtils.clamp(0.028 * acceleration - 0.12 * ride.pitchSpeed, -0.20, 0.20);
+    const jolt = THREE.MathUtils.clamp(0.26 * verticalChange - 0.64 * pitchChange, -1.2, 1.2);
+    antennaMotion.velocity += jolt;
+    antennaMotion.velocity += (105 * (target - antennaMotion.angle) - 7.5 * antennaMotion.velocity) * dt;
+    const angle = antennaMotion.angle + antennaMotion.velocity * dt;
+    antennaMotion.angle = THREE.MathUtils.clamp(angle, -0.34, 0.34);
+    if (angle !== antennaMotion.angle) antennaMotion.velocity *= -0.18;
   }
 
   /** Park both windshield wipers and restart the interval between sweeps. */
@@ -1544,21 +1651,30 @@
    */
   function updateDustParticles(dt) {
     if (reducedMotion) return;
-    const direction = state.speed < 0 ? -1 : 1;
+    const slip = wheelMotion.slip;
+    const direction = slip > 0.05 ? wheelMotion.direction : Math.sign(state.speed) || 1;
     const axle = direction < 0 ? 1 : 0;
     const kick = Math.min(1, support[axle].force / suspensionGravity);
-    dustBudget += dt * Math.max(0, Math.abs(state.speed) - 1.5) * kick * (2.35 + ride.motor * 2.0);
+    const rollingDust = kick * Math.max(0, Math.abs(state.speed) - 1.5) * (2.35 + Math.abs(ride.motor) * 2.0);
+    const rearLoad = support[0].force;
+    const totalLoad = rearLoad + support[1].force;
+    const spinDust = 148 * slip * Math.min(1, totalLoad / suspensionGravity);
+    dustBudget += dt * (rollingDust + spinDust);
     while (dustBudget >= 1) {
-      const x = state.distance + axlePositions[axle] - direction * 0.42;
+      const fromSpin = spinDust > 0 && nextSceneryRandom() * (rollingDust + spinDust) < spinDust;
+      const emittingAxle = fromSpin ? (nextSceneryRandom() * totalLoad < rearLoad ? 0 : 1) : axle;
+      const burst = fromSpin ? slip : 0;
+      const x = state.distance + axlePositions[emittingAxle] - direction * (0.42 + 0.25 * burst * nextSceneryRandom());
       const side = nextSceneryRandom() < 0.5 ? -1 : 1;
-      const z = getTrailCenter(x) + side * (1.0 + 0.35 * nextSceneryRandom());
-      const particle = startDustParticle(x, getTrailHeight(x) + 0.14, z);
-      particle.vx = -direction * (0.8 + nextSceneryRandom() * 3.3) + state.speed * 0.13;
-      particle.vy = 0.54 + nextSceneryRandom() * 1.37;
-      particle.vz = side * (0.06 + nextSceneryRandom() * 0.72);
-      particle.life = 0.52 + nextSceneryRandom() * 0.8;
-      particle.opacity = 0.28;
-      particle.size = 1;
+      const lateral = side * (1.0 + 0.35 * nextSceneryRandom());
+      const z = getTrailCenter(x) + lateral;
+      const particle = startDustParticle(x, getGroundHeight(x, lateral) + 0.14, z);
+      particle.vx = -direction * (0.8 + nextSceneryRandom() * (3.3 + 2.0 * burst)) + state.speed * 0.13;
+      particle.vy = 0.54 + nextSceneryRandom() * (1.37 + 0.68 * burst);
+      particle.vz = side * (0.06 + nextSceneryRandom() * (0.72 + 0.65 * burst));
+      particle.life = 0.52 + nextSceneryRandom() * (0.8 + 0.25 * burst);
+      particle.opacity = 0.28 + 0.24 * burst;
+      particle.size = 1 + 0.55 * burst;
       dustBudget--;
     }
     for (let i = 0; i < dustCount; i++) {
@@ -2192,7 +2308,6 @@
   stormCloud.visible = false;
   stormCloud.frustumCulled = false;
   scene.add(stormCloud);
-  let lastStormVeil = -1;
 
   /**
    * Sample occasional banks of suspended lunar dust by route distance.
@@ -2215,11 +2330,7 @@
     scene.fog.far = THREE.MathUtils.lerp(460, 48, strength);
     stormTint.copy(dustDay).lerp(dustNight, darkness);
     scene.fog.color.lerp(stormTint, strength * 0.86);
-    const veil = Math.round(strength * 64) / 64;
-    if (veil !== lastStormVeil) {
-      game.style.setProperty('--dust-veil', String(veil));
-      lastStormVeil = veil;
-    }
+    skyMaterial.uniforms.brightness.value = (1 - 0.36 * darkness) * (1 - 0.32 * strength);
     stormCloud.visible = strength > 0.01 && !reducedMotion;
     if (!stormCloud.visible) return;
     stormMaterial.uniforms.strength.value = strength;
@@ -2257,11 +2368,6 @@
     for (const { light, offset } of roverSideLights) {
       light.intensity = 18.5 * darkness;
       body.localToWorld(light.position.copy(offset));
-    }
-    const shadow = Math.round(darkness * 128) / 128;
-    if (shadow !== lastShadow) {
-      lastShadow = shadow;
-      game.style.setProperty('--polar-shadow', String(shadow));
     }
   }
 
@@ -2608,6 +2714,16 @@
   }
 
   /**
+   * Share the distance falloff between camera shake and impact vibration.
+   * @param {number} roverX - Rover position along the route.
+   * @param {number} impactX - Impact position along the route.
+   * @returns {number} Impact proximity from 0 to 1.
+   */
+  function getMeteorImpactProximity(roverX, impactX) {
+    return 1 - THREE.MathUtils.smoothstep(Math.abs(roverX - impactX), 16, 48);
+  }
+
+  /**
    * Time the approach, ground impact, and crater formation with gameplay.
    * @param {number} dt - Elapsed frame time in seconds.
    * @param {number} now - Animation clock in milliseconds.
@@ -2634,6 +2750,13 @@
       meteorCraters.set(event.region, event.crater);
       refreshMeteorTerrain(event.crater);
       event.impactSound = playSoundEffect('meteorImpact', radioVoice ? 0.54 : 0.86);
+      const proximity = getMeteorImpactProximity(state.distance, event.target.x);
+      if (proximity > 0.08) {
+        const thump = Math.round(65 + 90 * proximity);
+        const rumble = Math.round(30 + 46 * proximity);
+        const tail = Math.round(18 + 24 * proximity);
+        playHaptic([thump, 42, rumble, 40, tail], true);
+      }
       if (!state.result && state.battery > 0) {
         noticeUntil = now + 2700;
         setHudMessage('Meteor impact · fresh crater');
@@ -2671,14 +2794,26 @@
   }
 
   /**
-   * @returns {boolean} Whether the rover has throttle input.
+   * Read the newest held input, giving the keyboard priority over touch.
+   * @returns {-1|0|1} Reverse, coast, or forward.
    */
-  function isThrottleHeld() {
-    return !state.result && (pointer !== null || driveKeys.size > 0);
+  function getDriveDirection() {
+    if (state.result) return 0;
+    let direction = 0;
+    for (const held of drivePointers.values()) direction = held;
+    for (const held of driveKeys.values()) direction = held;
+    return direction;
   }
 
   function syncThrottleIndicator() {
-    throttle.classList.toggle('pressed', isThrottleHeld());
+    const direction = getDriveDirection();
+    for (const [button, pedalDirection] of driveButtons) {
+      button.classList.toggle('pressed', direction === pedalDirection);
+    }
+  }
+
+  function setDriveControlsDisabled(disabled) {
+    for (const button of driveButtons.keys()) button.disabled = disabled;
   }
 
   /**
@@ -2688,12 +2823,9 @@
   function setRunPresentation(started) {
     if (started === hasStarted) return;
     hasStarted = started;
+    if (started && driveButtons.has(document.activeElement)) game.focus({ preventScroll: true });
     game.classList.toggle('has-started', started);
-    if (started && document.activeElement === throttle) game.focus({ preventScroll: true });
     throttle.hidden = started;
-    driveHint.innerHTML = started
-      ? 'Hold Space or the playfield to drive.<br>Release to coast.'
-      : 'Hold Space or touch to drive.<br>Release to coast.';
   }
 
   /**
@@ -2724,10 +2856,9 @@
   }
 
   /**
-   * Enter fullscreen from a driving gesture when the browser allows it.
-   * @param {Function} [onFailure=updateFullscreenButton] - Handler for a refused request.
+   * @param {Function} onFailure - Handler for a refused fullscreen request.
    */
-  function requestGameFullscreen(onFailure = updateFullscreenButton) {
+  function requestGameFullscreen(onFailure) {
     if (getFullscreenElement() || !isFullscreenAvailable()) return;
     try {
       if (game.requestFullscreen && document.fullscreenEnabled !== false) {
@@ -2766,47 +2897,52 @@
   updateFullscreenButton();
 
   /**
-   * Release all keys and any captured pointer so the rover can coast.
+   * Release keyboard input and all captured touch or mouse input.
    */
   function releaseDriveInputs() {
+    stopHaptics();
     driveKeys.clear();
-    fullscreenOnRelease = false;
-    const activePointer = pointer;
-    pointer = null;
-    if (activePointer !== null && game.hasPointerCapture(activePointer)) game.releasePointerCapture(activePointer);
+    for (const pointerId of drivePointers.keys()) {
+      if (game.hasPointerCapture(pointerId)) game.releasePointerCapture(pointerId);
+    }
+    drivePointers.clear();
     syncThrottleIndicator();
+  }
+
+  function getGameMidpointX() {
+    const bounds = game.getBoundingClientRect();
+    return bounds.left + bounds.width * 0.5;
   }
 
   // Pointer and keyboard controls.
   game.addEventListener('pointerdown', (event) => {
-    if (!running || state.result || pointer !== null || event.button !== 0) return;
+    if (!running || state.result || drivePointers.has(event.pointerId) || event.button !== 0) return;
     const control = event.target instanceof Element ? event.target.closest('button, a') : null;
-    if (control && control !== throttle) return;
+    if (control && !driveButtons.has(control)) return;
     event.preventDefault();
     initializeAudio();
-    pointer = event.pointerId;
-    game.setPointerCapture(pointer);
-    if (!hasStarted) {
-      fullscreenOnRelease = event.pointerType === 'touch' || (touchLayout.matches && event.pointerType === 'pen');
-      if (touchLayout.matches && event.pointerType === 'mouse') requestGameFullscreen();
-    }
+    const splitScreen = event.pointerType === 'touch' || touchLayout.matches;
+    const direction = driveButtons.get(control) ?? (splitScreen && event.clientX < getGameMidpointX() ? -1 : 1);
+    drivePointers.set(event.pointerId, direction);
+    game.setPointerCapture(event.pointerId);
     setRunPresentation(true);
     syncThrottleIndicator();
   });
-  /**
-   * Release the throttle when the driving pointer is released or canceled.
-   * @param {PointerEvent} event - Pointer release or capture-loss event.
-   */
-  function handlePointerRelease(event) {
-    if (event.pointerId !== pointer) return;
-    const enterFullscreen = fullscreenOnRelease && event.type === 'pointerup';
-    fullscreenOnRelease = false;
-    pointer = null;
+
+  game.addEventListener('pointermove', (event) => {
+    const heldDirection = drivePointers.get(event.pointerId);
+    if (!heldDirection || (event.pointerType !== 'touch' && !touchLayout.matches)) return;
+    const offset = event.clientX - getGameMidpointX();
+    // Ignore small movements at the split so a resting thumb does not shift gears.
+    if (Math.abs(offset) <= 10 || Math.sign(offset) === heldDirection) return;
+    drivePointers.delete(event.pointerId);
+    drivePointers.set(event.pointerId, Math.sign(offset));
     syncThrottleIndicator();
-    if (enterFullscreen) {
-      initializeAudio();
-      requestGameFullscreen();
-    }
+  });
+
+  /** @param {PointerEvent} event - Pointer release, cancellation, or capture loss. */
+  function handlePointerRelease(event) {
+    if (drivePointers.delete(event.pointerId)) syncThrottleIndicator();
   }
   for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
     game.addEventListener(name, handlePointerRelease);
@@ -2819,31 +2955,29 @@
   function restoreDrivingFocus(event) {
     if (event.detail === 0 || state.result || !(event.target instanceof Element)) return;
     const button = event.target.closest('button');
-    if (button && button !== throttle && !button.disabled) {
+    if (button && !driveButtons.has(button) && !button.disabled) {
       game.focus({ preventScroll: true });
     }
   }
 
   game.addEventListener('click', restoreDrivingFocus);
 
-  /**
-   * Check for Space or the up arrow.
-   * @param {KeyboardEvent} event - Keyboard input.
-   * @returns {boolean} Whether this key drives the rover.
-   */
-  const isDriveKey = (event) => event.code === 'Space' || event.code === 'ArrowUp';
   window.addEventListener('keydown', (event) => {
     if (event.altKey || event.ctrlKey || event.metaKey) return;
     if (event.code === 'KeyR' && !event.repeat) resetRun();
     if (event.code === 'KeyC' && !event.repeat) toggleCameraView();
     if (event.code === 'KeyM' && !event.repeat) toggleMasterMute();
-    if (!running || state.result || !isDriveKey(event)) return;
-    if (event.code === 'Space' && event.target instanceof Element
-        && event.target.closest('button, a') && event.target !== throttle) return;
+    const activationKey = event.code === 'Space' || event.code === 'Enter';
+    const control = event.target instanceof Element ? event.target.closest('button, a') : null;
+    const pedalDirection = activationKey ? driveButtons.get(control) : undefined;
+    if (!running || state.result || (activationKey && control && !pedalDirection)) return;
+    const direction = pedalDirection ?? driveKeyDirections[event.code];
+    if (direction !== 1 && direction !== -1) return;
     event.preventDefault();
-    if (!driveKeys.has(event.code)) initializeAudio();
-    driveKeys.add(event.code);
-    if (!hasStarted && touchLayout.matches) requestGameFullscreen();
+    if (!driveKeys.has(event.code)) {
+      initializeAudio();
+      driveKeys.set(event.code, direction);
+    }
     setRunPresentation(true);
     syncThrottleIndicator();
   });
@@ -2890,6 +3024,7 @@
     stopRadioMessage();
     state.speed = 0;
     ride.motor = 0;
+    wheelMotion.slip = 0;
     releaseDriveInputs();
     updateAudioMix();
     hud.inert = true;
@@ -2909,10 +3044,13 @@
     lastSouthPoleWarningCycle = -1;
     heardMissionBriefings.clear();
     fullRoverAirtime = 0;
+    lowGravityAfter = 0;
     gravityCall = 'ready';
     apolloTracksCall = 'ready';
     Object.assign(state, { distance: 0, speed: 0, battery: 76, count: 0, result: null });
     runPeakDistance = 0;
+    Object.assign(wheelMotion, { direction: 0, shiftTime: 0, slip: 0, angle: 0 });
+    Object.assign(antennaMotion, { angle: 0, velocity: 0 });
     resetSuspension();
     resetDustParticles();
     resetLandingTracks();
@@ -2935,7 +3073,7 @@
     getGameElement('result').hidden = true;
     setHudMessage('Collect battery packs along the ridge.');
     updateHud();
-    if (moveFocus) throttle.focus({ preventScroll: true });
+    if (moveFocus) (touchLayout.matches ? touchForward : throttle).focus({ preventScroll: true });
   }
 
   /**
@@ -2959,6 +3097,42 @@
   }
 
   /**
+   * Bleed off horizontal speed during a coast, including when no tires are in contact.
+   * @param {number} speed - Signed speed in meters per second.
+   * @param {number} slopePull - Signed acceleration from the suspension contacts.
+   * @param {number} drag - Resistance from the suspension contacts.
+   * @param {number} dt - Simulation step in seconds.
+   * @returns {number} Signed speed after slowing without crossing zero.
+   */
+  function getCoastingSpeed(speed, slopePull, drag, dt) {
+    const direction = Math.sign(speed);
+    const coastBrake = 0.38 + 0.008 * speed * speed;
+    const deceleration = Math.max(coastBrake, drag - direction * slopePull);
+    return direction * Math.max(0, Math.abs(speed) - deceleration * dt);
+  }
+
+  /**
+   * Roll with the ground during normal driving and briefly spin toward the new direction on a reversal.
+   * @param {number} dt - Simulation step in seconds.
+   * @param {number} direction - Powered direction requested this step.
+   * @param {number} travel - Signed distance the rover moved.
+   * @param {number} previousSpeed - Signed speed at the start of the step.
+   */
+  function updateWheelSpin(dt, direction, travel, previousSpeed) {
+    if (direction && direction !== wheelMotion.direction) {
+      if (wheelMotion.direction || previousSpeed * direction < -0.6) {
+        wheelMotion.shiftTime = 0.48;
+        if (ride.traction > 0.08) playHaptic(tireSpinHapticPattern);
+      }
+      wheelMotion.direction = direction;
+    }
+    wheelMotion.shiftTime = Math.max(0, wheelMotion.shiftTime - dt * (direction ? 1 : 3));
+    wheelMotion.slip = THREE.MathUtils.smoothstep(wheelMotion.shiftTime, 0, 0.48);
+    const treadTravel = THREE.MathUtils.lerp(travel, wheelMotion.direction * 10.5 * dt, wheelMotion.slip);
+    wheelMotion.angle = (wheelMotion.angle - treadTravel / wheelRadius) % (2 * Math.PI);
+  }
+
+  /**
    * Advance the fixed-step driving simulation, battery, and pickups.
    * @param {number} dt - Simulation step in seconds.
    * @param {number} now - Animation clock in milliseconds.
@@ -2967,39 +3141,50 @@
   function advanceSimulation(dt, now, audioDelay) {
     if (state.result) return;
     state.battery = Math.max(0, state.battery - standbyDrain * dt);
-    const powered = isThrottleHeld() && state.battery > 0;
-    const effort = powered ? 1 : 0;
-    ride.motor += (effort - ride.motor) * (1 - Math.exp(-dt / (powered ? 0.21 : 0.085)));
+    const direction = state.battery > 0 ? getDriveDirection() : 0;
+    const powered = direction !== 0;
+    const previousSpeed = state.speed;
+    const braking = direction * previousSpeed < 0;
+    if (ride.motor * direction < 0) ride.motor = 0;
+    const motorResponse = powered && !braking ? 0.21 : 0.085;
+    ride.motor += (direction - ride.motor) * (1 - Math.exp(-dt / motorResponse));
     const grade = getTrailGrade(state.distance);
     const looseDust = ride.looseDust;
-    const previousSpeed = state.speed;
-    const driveForce = state.battery > 0
-      ? ride.motor * (4.95 - 0.064 * Math.max(0, state.speed)) * ride.traction * (1 - 0.16 * looseDust) : 0;
+    const drivenSpeed = Math.max(0, previousSpeed * Math.sign(ride.motor));
+    const torque = Math.max(0, 4.95 - drivenSpeed * (ride.motor < 0 ? 0.52 : 0.064));
+    const driveForce = ride.motor * torque * ride.traction * (1 - 0.16 * looseDust) * (1 - 0.20 * wheelMotion.slip);
     const contact = ride.traction;
     const staticResistance = (0.39 + 0.31 * looseDust) * contact;
     const drag = staticResistance + 0.0105 * state.speed * state.speed * contact * contact;
     const slopePull = ride.slopePull;
-    if (hasStarted || powered) {
+    if (powered) {
       const nextSpeed = integrateTrailVelocity(previousSpeed, driveForce + slopePull, drag, dt);
       state.speed = THREE.MathUtils.clamp(nextSpeed, -16, 16);
+    } else {
+      state.speed = getCoastingSpeed(previousSpeed, slopePull, drag, dt);
     }
     const priorDistance = state.distance;
     const delta = (previousSpeed + state.speed) * 0.5 * dt;
     state.distance = Math.max(0, state.distance + delta);
     if (state.distance === 0 && state.speed < 0) state.speed = 0;
+    const travel = state.distance - priorDistance;
     runPeakDistance = Math.max(runPeakDistance, state.distance);
+    updateWheelSpin(dt, direction, travel, previousSpeed);
     if (powered) {
-      const load = 0.47 + 0.23 * Math.max(0, grade) + 0.012 * Math.abs(state.speed)
+      const uphillGrade = Math.max(0, grade * (Math.sign(travel) || direction));
+      const load = 0.47 + 0.23 * uphillGrade + 0.012 * Math.abs(state.speed)
         + 0.135 * getDifficultyAt(state.distance) + 0.11 * looseDust;
-      const travel = Math.abs(state.distance - priorDistance);
-      state.battery = Math.max(0, state.battery - ride.motor * (0.21 * dt + travel * load));
+      state.battery = Math.max(0, state.battery - Math.abs(ride.motor) * (0.21 * dt + Math.abs(travel) * load));
     }
     const priorVerticalSpeed = ride.verticalSpeed;
     const priorPitchSpeed = ride.pitchSpeed;
     const wasAirborne = support.every((axle) => axle.gap > 0.022);
     updateSuspension(dt);
     const airborne = support.every((axle) => axle.gap > 0.022);
-    updateRoofCargo(dt, ride.verticalSpeed - priorVerticalSpeed, ride.pitchSpeed - priorPitchSpeed, airborne, wasAirborne);
+    const verticalChange = ride.verticalSpeed - priorVerticalSpeed;
+    const pitchChange = ride.pitchSpeed - priorPitchSpeed;
+    updateRoofCargo(dt, verticalChange, pitchChange, airborne, wasAirborne);
+    updateAntenna(dt, (state.speed - previousSpeed) / dt, verticalChange, pitchChange);
     updateAxleLandings(dt, audioDelay);
     updateJumpRadioCue(dt);
     if (state.distance >= getBatteryPackDistance(state.count)) {
@@ -3015,9 +3200,7 @@
     if (state.battery <= 0 && !depleted) setHudMessage('Battery empty. Coast toward the next pack.');
     depleted = state.battery <= 0;
     if (noticeUntil && now > noticeUntil) noticeUntil = 0;
-    const stoppedAtStart = state.distance <= 0 && slopePull <= staticResistance;
-    const staysStopped = contact > 0.08 && Math.abs(slopePull) <= staticResistance;
-    if (depleted && Math.abs(state.speed) < 0.08 && (!hasStarted || stoppedAtStart || staysStopped)) {
+    if (depleted && Math.abs(state.speed) < 0.08 && (!hasStarted || state.distance <= 0 || !airborne)) {
       finishRun();
     }
   }
@@ -3042,8 +3225,9 @@
       const nearby = missionSites.find((site) => Math.abs(state.distance - site.x) < 19);
       const phase = getLightingPhase(state.distance);
       const shadow = getPolarShadow(state.distance);
-      if (state.speed < -0.8) setHudMessage('Rolling back downhill. Hold to climb.');
-      else if (nearby) setHudMessage(nearby.title);
+      if (state.speed < -0.8) {
+        setHudMessage(wheelMotion.direction < 0 ? 'Reversing.' : 'Rolling back downhill. Hold to climb.');
+      } else if (nearby) setHudMessage(nearby.title);
       else if (getDustStormAt(state.distance) > 0.43) setHudMessage('Dust storm · low visibility.');
       else if (ride.looseDust > 0.27) setHudMessage('Crater floor · loose regolith reduces traction.');
       else if (state.distance >= 320 && state.distance < 570) setHudMessage('Wider gaps between packs. Coast downhill to save charge.');
@@ -3214,8 +3398,7 @@
     if (reducedMotion || !meteorEvent?.impacted) return;
     const age = meteorEvent.elapsed - meteorFlightTime;
     if (age >= 0.59) return;
-    const distance = Math.abs(x - meteorEvent.target.x);
-    const proximity = 1 - THREE.MathUtils.smoothstep(distance, 16, 48);
+    const proximity = getMeteorImpactProximity(x, meteorEvent.target.x);
     const decay = 1 - THREE.MathUtils.smoothstep(age, 0.04, 0.59);
     const amplitude = 0.43 * proximity * decay * decay;
     camera.position.x += amplitude * 0.56 * Math.sin(age * 63);
@@ -3236,6 +3419,7 @@
     rover.rotation.y = -Math.atan2(getTrailCenter(x + 0.6) - getTrailCenter(x - 0.6), 1.2);
     body.position.y = ride.y;
     body.rotation.z = ride.pitch;
+    antenna.rotation.z = antennaMotion.angle;
     updateWindshieldWipers(dt);
     for (const cargo of roofCargo) {
       cargo.bag.position.y = cargo.restY + cargo.lift;
@@ -3249,7 +3433,7 @@
       const groundContact = getWheelContactHeight(x + lever, getTrailGrade(x + lever), z);
       const suspensionReach = ride.y + offset * pitchSine - springReach;
       wheel.position.set(lever, Math.max(groundContact, suspensionReach), z);
-      wheel.rotation.z = -(x / wheelRadius) % (2 * Math.PI);
+      wheel.rotation.z = wheelMotion.angle;
       armTop.set(lever - 0.14, ride.y + offset * pitchSine + 0.13, z * 0.68);
       armBottom.set(lever + 0.12, wheel.position.y + 0.015, z * 0.83);
       armDirection.subVectors(armTop, armBottom);
@@ -3276,12 +3460,12 @@
     running = false;
     releaseDriveInputs();
     updateAudioMix();
-    throttle.disabled = true;
+    setDriveControlsDisabled(true);
     setHudMessage('Graphics interrupted. Waiting for the scene to recover.');
   });
   renderer.domElement.addEventListener('webglcontextrestored', () => {
     running = true;
-    throttle.disabled = false;
+    setDriveControlsDisabled(false);
     setHudMessage('Graphics restored. Hold to continue.');
   });
 

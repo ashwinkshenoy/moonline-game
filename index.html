@@ -18,7 +18,7 @@
 <meta property="og:image:alt" content="The Moonline rover on a lunar hillside with Earth rising in the background.">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" type="image/x-icon" href="assets/moonline-favicon.ico?v=2">
-<link rel="stylesheet" href="moonline.css?v=2">
+<link rel="stylesheet" href="moonline.css?v=6">
 </head>
 <body>
 <main id="game" tabindex="-1" aria-label="Moonline driving area">
@@ -27,7 +27,7 @@
     <header class="top">
       <div>
         <h1 aria-label="Moonline"><span class="wordmark" aria-hidden="true">Moon<span class="wordmark-accent">l<span class="wordmark-i">ı<span class="wordmark-pin"><svg class="wordmark-orbit" viewBox="0 0 240 72" preserveAspectRatio="none"><path d="M1 49 C66 19 142 4 195 5 C226 5 240 13 236 27"/></svg><span class="wordmark-star">✦</span></span></span>ne</span></span></h1>
-        <p class="credit">Developed by <a href="https://x.com/ashwinkshenoy" target="_blank" rel="noopener noreferrer">@ashwinkshenoy</a></p>
+        <p class="credit">Developed by <a href="https://github.com/ashwinkshenoy" target="_blank" rel="noopener noreferrer">@ashwinkshenoy</a></p>
       </div>
       <div class="top-right">
         <div class="audio-toggles" role="group" aria-label="Engine and music controls">
@@ -57,9 +57,13 @@
           <div class="track" id="pack-progress" role="progressbar" aria-label="Progress to next pack" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="fill" id="progress"></div></div>
         </section>
         <div class="controls">
-          <button class="throttle" id="throttle" aria-keyshortcuts="Space ArrowUp"><span class="chevrons" aria-hidden="true">»</span> Hold to drive</button>
-          <span class="hint" id="drive-hint">Hold Space or touch to drive.<br>Release to coast.</span>
+          <button class="throttle" id="throttle" aria-keyshortcuts="Space ArrowUp ArrowRight"><span class="chevrons" aria-hidden="true">»</span> Hold to drive</button>
+          <span class="hint" id="drive-hint">Hold ↑, →, or Space to drive. Hold ↓ or ← to reverse.<br>Release to coast.</span>
         </div>
+      </div>
+      <div class="touch-controls" role="group" aria-label="Touch driving controls">
+        <button class="touch-pedal" id="touch-reverse" type="button"><span aria-hidden="true">«</span> Hold to reverse</button>
+        <button class="touch-pedal" id="touch-forward" type="button">Hold to drive <span aria-hidden="true">»</span></button>
       </div>
     </div>
   </div>
@@ -94,12 +98,12 @@
   </section>
 </main>
 <script src="vendor/three.min.js" defer></script>
-<script src="assets/moonline-assets.js" defer></script>
+<script src="assets/moonline-assets.js?v=4" defer></script>
 <script src="vendor/three-gltf-loader.js" defer></script>
-<script src="assets/rover/moonline-rover-data.js?v=3" defer></script>
+<script src="assets/rover/moonline-rover-data.js?v=4" defer></script>
 <script src="assets/terrain/moonline-surface-data.js" defer></script>
 <script src="assets/battery/moonline-battery-data.js" defer></script>
 <script src="assets/meteor/moonline-meteor-data.js" defer></script>
-<script src="moonline.js?v=3" defer></script>
+<script src="moonline.js?v=10" defer></script>
 </body>
 </html>

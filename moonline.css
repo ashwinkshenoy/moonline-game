@@ -1068,18 +1068,62 @@ h1 {
   }
 }
 
-#game {
-  --polar-shadow: 0;
+.touch-controls {
+  display: none;
 }
 
-#game:before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
-  background: #050915;
-  opacity: clamp(0, calc(.68 * var(--polar-shadow) + .19 * var(--dust-veil, 0)), .88);
+@media (pointer: coarse) {
+  #game .controls {
+    display: none;
+  }
+
+  #game:not(.has-started) .touch-controls {
+    display: grid;
+    grid-template-columns: repeat(2,minmax(0,1fr));
+    gap: clamp(8px,2vw,14px);
+  }
+
+  .touch-pedal {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: .42em;
+    min-height: 48px;
+    padding: 8px;
+    border: 1px solid #e8d5e166;
+    border-radius: 14px;
+    background: #262334ed;
+    color: var(--paper);
+    font: 750 clamp(13px,3.6vw,17px)/1.15 system-ui,sans-serif;
+    text-align: center;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .touch-pedal span {
+    font-size: 1.42em;
+    line-height: 1;
+  }
+
+  #touch-forward {
+    border-color: #e9ff9c;
+    background: #d6ff55;
+    color: #171e13;
+  }
+
+  #touch-reverse.pressed {
+    border-color: var(--lime);
+    background: #403b4e;
+  }
+
+  #touch-forward.pressed {
+    background: #b9ec38;
+  }
+
+  .touch-pedal:disabled {
+    opacity: .55;
+  }
 }
 
 #game>canvas {

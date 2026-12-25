@@ -10,4 +10,4 @@
 
 Drive a lunar rover across an endless route of hills and craters. Collect battery packs to stay powered and beat your saved distance record.
 
-Hold **Space** or **↑** to drive. On mobile, touch and hold the playfield. Release to coast.
+Hold **Space**, **↑**, or **→** to drive forward. Hold **↓** or **←** to reverse. On mobile, hold the left side to reverse or the right side to drive forward. Release to slow down.
