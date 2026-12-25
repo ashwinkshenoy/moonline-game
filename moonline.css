@@ -1077,10 +1077,15 @@ h1 {
     display: none;
   }
 
-  #game:not(.has-started) .touch-controls {
+  #game:not(.has-started) .touch-controls,
+  #game.touch-pedal-held .touch-controls {
     display: grid;
     grid-template-columns: repeat(2,minmax(0,1fr));
     gap: clamp(8px,2vw,14px);
+  }
+
+  #game.touch-pedal-held .touch-controls {
+    opacity: 0;
   }
 
   .touch-pedal {
@@ -1099,6 +1104,7 @@ h1 {
     touch-action: none;
     user-select: none;
     -webkit-user-select: none;
+    -webkit-touch-callout: none;
   }
 
   .touch-pedal span {

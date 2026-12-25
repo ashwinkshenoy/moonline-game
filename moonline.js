@@ -220,6 +220,7 @@
   const southPoleWarning = 'Moonline, you’re entering the lunar South Pole. Visibility is dropping. Take it slow and watch for crater rims.';
   const clips = new Map();
   const loopLayers = new Map();
+  const loopCutoffs = new Map([['music', 32], ['nightMusic', 32], ['motor', 145], ['surface', 125]]);
   try {
     muted = localStorage.getItem('moonline-muted') === 'true';
     for (const control of Object.values(layerControls)) {
@@ -274,6 +275,13 @@
     loopLayers.set(name, gain);
   }
 
+  function startAvailableAudioLoops() {
+    for (const [name, cutoff] of loopCutoffs) {
+      const buffer = clips.get(name);
+      if (buffer && !loopLayers.has(name)) startAudioLoop(name, buffer, cutoff);
+    }
+  }
+
   function disableAudioControls() {
     audioFailed = true;
     refreshAudioControls();
@@ -297,6 +305,7 @@
       compressor.connect(audioContext.destination);
       audioContext.addEventListener('statechange', () => {
         if (audioContext.state !== 'running') return;
+        startAvailableAudioLoops();
         applyMasterMute();
         updateAudioMix();
       });
@@ -304,9 +313,7 @@
         const bytes = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
         audioContext.decodeAudioData(bytes.buffer).then((buffer) => {
           clips.set(name, buffer);
-          if (name === 'motor') startAudioLoop(name, buffer, 145);
-          if (name === 'surface') startAudioLoop(name, buffer, 125);
-          if (name === 'music' || name === 'nightMusic') startAudioLoop(name, buffer, 32);
+          if (audioContext.state === 'running') startAvailableAudioLoops();
           updateAudioMix();
         }).catch((error) => console.warn('Could not decode rover audio sample:', name, error));
       }
@@ -323,9 +330,12 @@
     else applyMasterMute();
   }
 
-  /** @param {Event} event - The first tap or another playback-eligible gesture. */
+  /** @param {Event} event - A trusted input that can start playback. */
   function unlockAudioFromGesture(event) {
-    if (event.isTrusted && audioContext?.state !== 'running') initializeAudio();
+    if (!event.isTrusted || muted || document.hidden || audioContext?.state === 'running') return;
+    initializeAudio();
+    // Start the decoded loops inside touchend, when WebKit can unlock the context.
+    if (event.type === 'touchend' && audioContext && !audioFailed) startAvailableAudioLoops();
   }
 
   /**
@@ -536,6 +546,7 @@
   let cameraHeight = 0;
   const driveKeys = new Map();
   const drivePointers = new Map();
+  let firstTouchPedal = null;
   const driveKeyDirections = { Space: 1, ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1 };
   const wheelMotion = { direction: 0, shiftTime: 0, slip: 0, angle: 0 };
   const antennaMotion = { angle: 0, velocity: 0 };
@@ -2919,6 +2930,8 @@
       if (game.hasPointerCapture(pointerId)) game.releasePointerCapture(pointerId);
     }
     drivePointers.clear();
+    firstTouchPedal = null;
+    game.classList.remove('touch-pedal-held');
     syncThrottleIndicator();
   }
 
@@ -2927,8 +2940,8 @@
     return bounds.left + bounds.width * 0.5;
   }
 
-  // Touch activates Web Audio on release, even when pointer capture suppresses a click.
-  for (const type of ['pointerup', 'touchend', 'click']) {
+  // Safari can require the native touch release to start audible playback.
+  for (const type of ['touchstart', 'pointerup', 'touchend', 'click']) {
     window.addEventListener(type, unlockAudioFromGesture, { capture: true, passive: true });
   }
 
@@ -2938,11 +2951,17 @@
     const control = event.target instanceof Element ? event.target.closest('button, a') : null;
     if (control && !driveButtons.has(control)) return;
     event.preventDefault();
-    if (event.pointerType === 'mouse') initializeAudio();
-    const splitScreen = event.pointerType === 'touch' || touchLayout.matches;
+    unlockAudioFromGesture(event);
+    const touch = event.pointerType === 'touch';
+    const splitScreen = touch || touchLayout.matches;
     const direction = driveButtons.get(control) ?? (splitScreen && event.clientX < getGameMidpointX() ? -1 : 1);
     drivePointers.set(event.pointerId, direction);
-    game.setPointerCapture(event.pointerId);
+    if (!hasStarted && touch && (control === touchForward || control === touchReverse)) {
+      // Keep the original hit target in place until the first hold ends.
+      firstTouchPedal = event.pointerId;
+      game.classList.add('touch-pedal-held');
+    }
+    if (!touch) game.setPointerCapture(event.pointerId);
     setRunPresentation(true);
     syncThrottleIndicator();
   });
@@ -2960,7 +2979,14 @@
 
   /** @param {PointerEvent} event - Pointer release, cancellation, or capture loss. */
   function handlePointerRelease(event) {
-    if (drivePointers.delete(event.pointerId)) syncThrottleIndicator();
+    if (!drivePointers.delete(event.pointerId)) return;
+    syncThrottleIndicator();
+    if (event.pointerId !== firstTouchPedal) return;
+    requestAnimationFrame(() => {
+      if (event.pointerId !== firstTouchPedal) return;
+      firstTouchPedal = null;
+      game.classList.remove('touch-pedal-held');
+    });
   }
   for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
     game.addEventListener(name, handlePointerRelease);
@@ -2993,7 +3019,7 @@
     if (direction !== 1 && direction !== -1) return;
     event.preventDefault();
     if (!driveKeys.has(event.code)) {
-      initializeAudio();
+      unlockAudioFromGesture(event);
       driveKeys.set(event.code, direction);
     }
     setRunPresentation(true);
@@ -3007,8 +3033,10 @@
     if (document.hidden) {
       saveDistanceRecord(true);
       releaseDriveInputs();
+      applyMasterMute();
+    } else {
+      initializeAudio();
     }
-    applyMasterMute();
   });
   getGameElement('reset').addEventListener('click', resetRun);
   getGameElement('retry').addEventListener('click', resetRun);
@@ -3516,9 +3544,7 @@
     requestAnimationFrame(animateFrame);
   }
   resetRun();
-  if (prepareAudio() && (audioContext.state === 'running' || navigator.userActivation?.hasBeenActive)) {
-    initializeAudio();
-  }
+  initializeAudio();
   loadBlenderRover();
   loadBlenderTerrain();
   loadBlenderBattery();
