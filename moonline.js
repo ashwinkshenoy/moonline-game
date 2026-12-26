@@ -3165,6 +3165,13 @@
     window.addEventListener(type, unlockAudioFromGesture, { capture: true, passive: true });
   }
 
+  // Cancel Safari's native tap feedback for driving touches before it paints.
+  game.addEventListener('touchstart', (event) => {
+    if (!touchLayout.matches || !running || state.result || !(event.target instanceof Element)) return;
+    const control = event.target.closest('button, a');
+    if (!control || driveButtons.has(control)) event.preventDefault();
+  }, { passive: false });
+
   // Pointer and keyboard controls.
   game.addEventListener('pointerdown', (event) => {
     if (!running || state.result || drivePointers.has(event.pointerId) || event.button !== 0) return;

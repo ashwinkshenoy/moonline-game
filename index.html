@@ -18,7 +18,7 @@
 <meta property="og:image:alt" content="Moonline poster showing an ivory rover climbing a lunar ridge with Earth rising behind it.">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" type="image/x-icon" href="assets/moonline-favicon.ico?v=2">
-<link rel="stylesheet" href="moonline.css?v=7">
+<link rel="stylesheet" href="moonline.css?v=9">
 </head>
 <body>
 <main id="game" tabindex="-1" aria-label="Moonline driving area">
@@ -43,6 +43,10 @@
       </div>
     </header>
     <div class="lower">
+      <div class="touch-controls" role="group" aria-label="Touch driving controls">
+        <button class="touch-pedal" id="touch-reverse" type="button"><span aria-hidden="true">«</span> Hold to reverse</button>
+        <button class="touch-pedal" id="touch-forward" type="button">Hold to drive <span aria-hidden="true">»</span></button>
+      </div>
       <p id="status" role="status">Collect battery packs along the ridge.</p>
       <div class="bottom">
         <section class="dash" aria-label="Rover instruments">
@@ -60,10 +64,6 @@
           <button class="throttle" id="throttle" aria-keyshortcuts="Space ArrowUp ArrowRight"><span class="chevrons" aria-hidden="true">»</span> Hold to drive</button>
           <span class="hint" id="drive-hint">Hold ↑, →, or Space to drive. Hold ↓ or ← to reverse.<br>Release to coast.</span>
         </div>
-      </div>
-      <div class="touch-controls" role="group" aria-label="Touch driving controls">
-        <button class="touch-pedal" id="touch-reverse" type="button"><span aria-hidden="true">«</span> Hold to reverse</button>
-        <button class="touch-pedal" id="touch-forward" type="button">Hold to drive <span aria-hidden="true">»</span></button>
       </div>
     </div>
   </div>
@@ -104,6 +104,6 @@
 <script src="assets/terrain/moonline-surface-data.js" defer></script>
 <script src="assets/battery/moonline-battery-data.js" defer></script>
 <script src="assets/meteor/moonline-meteor-data.js" defer></script>
-<script src="moonline.js?v=17" defer></script>
+<script src="moonline.js?v=18" defer></script>
 </body>
 </html>
