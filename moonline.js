@@ -78,7 +78,13 @@
   const apolloTrackDistance = 656;
   const lowGravityBriefingDistance = missionSites.find((site) => site.kind === 'apollo').x + 65;
   const lightCycle = {
-    firstDusk: 390, duration: 2900, southPoleApproach: 770, nightStart: 1090, dawnStart: 1570, dayStart: 2250
+    firstDusk: 390,
+    duration: 5050,
+    polarNights: [
+      { dusk: 0, warning: 770, totalDark: 1090, dawn: 1570, daylight: 2250 },
+      { dusk: 3160, warning: 3320, totalDark: 3470, dawn: 4140, daylight: 4740 }
+    ],
+    eclipse: { ingress: 2570, totality: 2810, egress: 3160, end: 3400 }
   };
 
   /**
@@ -90,16 +96,33 @@
     return Math.max(0, distance - lightCycle.firstDusk) % lightCycle.duration;
   }
 
+  function getPolarNight(phase) {
+    const [first, second] = lightCycle.polarNights;
+    return phase < second.dusk ? first : second;
+  }
+
   /**
-   * Fade into shadow and back into daylight on each cycle.
+   * Fade into each South Pole stretch and back out at dawn.
    * @param {number} distance - Distance along the route in meters.
-   * @returns {number} Shadow strength from 0 to 1.
+   * @returns {number} Polar shadow strength from 0 to 1.
    */
   function getPolarShadow(distance) {
     const phase = getLightingPhase(distance);
-    const dusk = THREE.MathUtils.smoothstep(phase, 0, lightCycle.nightStart);
-    const dawn = THREE.MathUtils.smoothstep(phase, lightCycle.dawnStart, lightCycle.dayStart);
+    const night = getPolarNight(phase);
+    const dusk = THREE.MathUtils.smoothstep(phase, night.dusk, night.totalDark);
+    const dawn = THREE.MathUtils.smoothstep(phase, night.dawn, night.daylight);
     return dusk * (1 - dawn);
+  }
+
+  /**
+   * Sample the deepening and receding Earth shadow independently of polar darkness.
+   * @param {number} phase - Meters into the current lighting cycle.
+   * @returns {number} Eclipse strength from 0 to 1.
+   */
+  function getEclipseStrength(phase) {
+    const { ingress, totality, egress, end } = lightCycle.eclipse;
+    return THREE.MathUtils.smoothstep(phase, ingress, totality)
+      * (1 - THREE.MathUtils.smoothstep(phase, egress, end));
   }
   const standbyDrain = 0.45;
   const chunks = new Map();
@@ -208,11 +231,13 @@
   let radioCaption = '';
   let radioCaptionUntil = 0;
   let lowGravityAfter = 0;
-  let lastSouthPoleWarningCycle = -1;
+  let lastSouthPoleWarning = -1;
+  let lastEclipseBriefing = -1;
   const heardMissionBriefings = new Set();
   const scienceMessages = {
     lowGravity: 'Easy on the landing, Moonline. Gravity here is one-sixth of Earth’s. You’ll stay airborne longer than you’re used to.',
-    apolloTracks: 'See those tracks? No wind or rain to sweep them away. Apollo 15’s tracks were still visible from orbit 39 years later.'
+    apolloTracks: 'See those tracks? No wind or rain to sweep them away. Apollo 15’s tracks were still visible from orbit 39 years later.',
+    lunarEclipse: 'Moonline, we’re entering Earth’s shadow. Earth blocks the direct sunlight, but its atmosphere bends some light around the planet. Blue light scatters away, and the red light that reaches the Moon gives it that copper glow.'
   };
   let fullRoverAirtime = 0;
   let gravityCall = 'ready';
@@ -381,7 +406,9 @@
     const musicLevel = state.result || !running ? 0.15 : 0.40 + 0.12 * rolling;
     const ducking = radioVoice ? 0.40 : 1;
     const level = layerControls.music.muted ? 0 : musicLevel * ducking;
-    const nightMix = THREE.MathUtils.smoothstep(getPolarShadow(state.distance), 0.08, 0.92);
+    const eclipse = getEclipseStrength(getLightingPhase(state.distance));
+    const shadow = Math.max(getPolarShadow(state.distance), 0.62 * eclipse);
+    const nightMix = THREE.MathUtils.smoothstep(shadow, 0.08, 0.92);
     const angle = nightMix * Math.PI / 2;
     updateSoundLayer('music', nightMix === 1 ? 0 : level * Math.cos(angle), now);
     updateSoundLayer('nightMusic', level * Math.sin(angle) * 1.4, now);
@@ -468,9 +495,17 @@
 
     const phase = getLightingPhase(distance);
     const cycle = Math.floor((distance - lightCycle.firstDusk) / lightCycle.duration);
-    if (phase >= lightCycle.southPoleApproach && phase < lightCycle.nightStart
-        && cycle > lastSouthPoleWarningCycle) {
-      lastSouthPoleWarningCycle = cycle;
+    const { ingress, egress } = lightCycle.eclipse;
+    if (phase >= ingress && phase < egress && cycle > lastEclipseBriefing) {
+      lastEclipseBriefing = cycle;
+      playRadioMessage('lunarEclipse', scienceMessages.lunarEclipse, now);
+      return;
+    }
+
+    const night = getPolarNight(phase);
+    const passage = cycle * lightCycle.polarNights.length + lightCycle.polarNights.indexOf(night);
+    if (phase >= night.warning && phase < night.totalDark && passage > lastSouthPoleWarning) {
+      lastSouthPoleWarning = passage;
       playRadioMessage('southPoleWarning', southPoleWarning, now);
       return;
     }
@@ -575,11 +610,20 @@
   renderer.domElement.setAttribute('aria-hidden', 'true');
   const scene = new THREE.Scene();
   renderer.setClearColor(0x080a11, 0);
-  scene.fog = new THREE.Fog(0x8f99aa, 89, 460);
+  const clearFog = new THREE.Fog(0x697587, 104, 480);
+  scene.fog = clearFog.clone();
   const camera = new THREE.PerspectiveCamera(47, 1, 0.1, 1400);
-  const sky = new THREE.HemisphereLight(0xd9e4fa, 0x85868e, 1.56);
-  const sun = new THREE.DirectionalLight(0xfff9f1, 3.12);
-  const fill = new THREE.DirectionalLight(0xdce7fb, 0.59);
+  const daySunColor = new THREE.Color(0xfff3e1);
+  const dayFillColor = new THREE.Color(0xdbe7ff);
+  const daySkyColor = new THREE.Color(0xcbdcff);
+  const dayGroundColor = new THREE.Color(0x888a96);
+  const copperSunColor = new THREE.Color(0xff7b38);
+  const copperFillColor = new THREE.Color(0xdc6842);
+  const copperSkyColor = new THREE.Color(0xe97a4b);
+  const copperGroundColor = new THREE.Color(0x904238);
+  const sky = new THREE.HemisphereLight(daySkyColor, dayGroundColor, 1.03);
+  const sun = new THREE.DirectionalLight(daySunColor, 3.32);
+  const fill = new THREE.DirectionalLight(dayFillColor, 0.66);
   sun.castShadow = true;
   sun.shadow.mapSize.set(1024, 1024);
   Object.assign(sun.shadow.camera, {
@@ -595,8 +639,9 @@
   }));
   const stationLight = new THREE.PointLight(0xffe9c0, 54, 15, 1.7);
   const beamOrigin = new THREE.Vector3();
-  const dayFog = new THREE.Color(0x8f99aa);
+  const dayFog = clearFog.color;
   const nightFog = new THREE.Color(0x111c36);
+  const eclipseFog = new THREE.Color(0x73433a);
   scene.add(sky, sun, sun.target, fill, fill.target, headbeam, headbeam.target, stationLight);
   for (const { light } of roverSideLights) scene.add(light);
   const saucerSearchlights = Array.from({ length: 2 }, () => {
@@ -871,17 +916,21 @@
     const impact = crater ? shapeCrater(radius, crater.depth, crater.rim) : 0;
     if (offRoad === 0) return roadY + impact - 0.050 * rut;
     const worldZ = z + getTrailCenter(x);
-    const ridge = 9.2 * terrainNoise((x + 523) / 47, (worldZ - 183) / 52);
-    const brokenGround = 4.1 * terrainNoise(x / 21, worldZ / 24)
-      + 1.5 * terrainNoise((x + 44) / 7.8, (worldZ + 31) / 9.2)
-      + 0.37 * terrainNoise(x / 2.8, worldZ / 3.8);
-    const highlands = 5.0 * THREE.MathUtils.smoothstep(Math.abs(z), 7, 75);
+    const warp = 6.5 * terrainNoise(x / 35, worldZ / 33);
+    const ridge = 8.4 * terrainNoise((x + 523 + warp) / 45, (worldZ - 183) / 49);
+    const crest = 1 - Math.abs(terrainNoise((x + 60 + warp) / 24 - worldZ / 65, worldZ / 31));
+    const brokenGround = 4.6 * (crest * crest - 0.50)
+      + 3.7 * terrainNoise(x / 18, worldZ / 22)
+      + 1.60 * terrainNoise((x + 44) / 7.8, (worldZ + 31) / 9.2)
+      + 0.46 * terrainNoise(x / 2.8, worldZ / 3.8);
+    const highlands = 5.5 * THREE.MathUtils.smoothstep(Math.abs(z), 8, 68);
     const outlyingRelief = ridge + brokenGround + craterRelief(x, worldZ) + highlands - 1.4;
     const clearBowl = 0.36 + 0.64 * THREE.MathUtils.smoothstep(radius, 0.60, 1.22);
     const naturalGround = roadY + offRoad * outlyingRelief * clearBowl;
     const foreground = THREE.MathUtils.smoothstep(z, 2.9, 6.4);
     const bankCut = 1.75 * clearBowl;
-    const lowBank = roadY - bankCut + 0.6 * terrainNoise(x / 12, worldZ / 7.3);
+    const lowBank = roadY - bankCut + 1.30 * terrainNoise(x / 12, worldZ / 7.3)
+      + 0.42 * terrainNoise(x / 3.4, worldZ / 3.0);
     const sideBank = THREE.MathUtils.lerp(naturalGround, Math.min(naturalGround, lowBank), foreground);
     const meteorCrater = meteorCraters.get(Math.floor(x / meteorRegionLength));
     const meteorRelief = meteorCrater ? getMeteorCraterRelief(meteorCrater, x, worldZ) : 0;
@@ -929,9 +978,20 @@
   // Terrain materials and streamed scenery.
   const surfaceAssets = window.MOONLINE_LUNAR_SURFACE;
   const textureLoader = new THREE.TextureLoader();
-  // Sample Blender's equatorial panorama directly to keep the stars sharp.
+  // Match the visible disc in the baked equatorial panorama.
+  const earthLongitude = THREE.MathUtils.degToRad(-84.43);
+  const earthLatitude = THREE.MathUtils.degToRad(-0.42);
+  const earthBearing = new THREE.Vector3(Math.cos(earthLongitude) * Math.cos(earthLatitude),
+    Math.sin(earthLatitude), Math.sin(earthLongitude) * Math.cos(earthLatitude));
   const skyMaterial = new THREE.ShaderMaterial({
-    uniforms: { panorama: { value: null }, brightness: { value: 1 } },
+    uniforms: {
+      panorama: { value: null },
+      brightness: { value: 1 },
+      earthBearing: { value: earthBearing },
+      eclipse: { value: 0 },
+      eclipseVisibility: { value: 0 },
+      sunOffset: { value: 0 }
+    },
     side: THREE.BackSide,
     depthTest: false,
     depthWrite: false,
@@ -946,14 +1006,55 @@
     fragmentShader: `
       uniform sampler2D panorama;
       uniform float brightness;
+      uniform vec3 earthBearing;
+      uniform float eclipse;
+      uniform float eclipseVisibility;
+      uniform float sunOffset;
       varying vec3 skyDirection;
       #include <common>
+
+      vec3 drawEclipse(vec3 skyColor, vec3 direction, float facing) {
+        vec3 east = normalize(cross(earthBearing, vec3(0.0, 1.0, 0.0)));
+        vec3 north = cross(east, earthBearing);
+        vec2 p = vec2(dot(direction, east), dot(direction, north)) / facing;
+        float radius = length(p);
+        const float earthRadius = 0.0960;
+        float edge = max(fwidth(radius), 0.00035);
+        float earth = 1.0 - smoothstep(earthRadius - edge, earthRadius + edge, radius);
+        float earthlight = 1.0 - 0.998 * pow(eclipse, 0.45);
+        vec3 color = mix(skyColor, skyColor * earthlight + vec3(.0017, .0009, .0008) * eclipse, earth);
+
+        // The opaque Earth masks the solar disk and corona as they pass behind it.
+        float solarRadius = length(p - vec2(sunOffset, .011));
+        float solarDisk = 1.0 - smoothstep(.0115, .0130, solarRadius);
+        float corona = .39 * exp(-solarRadius * 53.0) + .075 * exp(-solarRadius * 17.0);
+        color += (1.0 - earth) * eclipseVisibility * (1.0 - .82 * eclipse)
+          * vec3(1.0, .60, .27) * (solarDisk * 3.0 + corona);
+
+        // The atmospheric layer is brightest near the limb facing the Sun.
+        float angle = atan(p.y, p.x + .00001);
+        float transmission = .85 + .17 * sin(9.0 * angle + .8)
+          + .10 * sin(19.0 * angle + 1.3) + .035 * sin(71.0 * angle);
+        float nearSun = exp(-abs(p.x - sunOffset) * 8.5);
+        float outside = smoothstep(-edge, edge, radius - earthRadius);
+        float limb = outside * exp(-abs(radius - earthRadius - .0008) * 630.0);
+        float aureole = outside * exp(-max(0.0, radius - earthRadius) * 125.0);
+        float rim = pow(eclipse, 1.55) * transmission * (.47 + .53 * nearSun);
+        color += rim * (vec3(1.40, .40, .085) * limb + vec3(.31, .039, .008) * aureole);
+        return color;
+      }
+
       void main() {
-        vec2 uv = equirectUv(normalize(skyDirection));
+        vec3 direction = normalize(skyDirection);
+        vec2 uv = equirectUv(direction);
         // The Blender render covers latitude -45° to +45°.
         uv.y = uv.y * 2.0 - 0.5;
         float coverage = smoothstep(0.0, 0.035, uv.y) * (1.0 - smoothstep(0.965, 1.0, uv.y));
         vec3 color = mix(vec3(0.0013, 0.0018, 0.0042), texture2D(panorama, uv).rgb, coverage);
+        float facing = dot(direction, earthBearing);
+        if (eclipseVisibility > 0.0 && facing > .965) {
+          color = mix(color, drawEclipse(color, direction, facing), smoothstep(.965, .982, facing));
+        }
         gl_FragColor = vec4(color * brightness, 1.0);
         #include <colorspace_fragment>
       }`
@@ -986,24 +1087,37 @@
     vertexColors: true,
     map: soilTexture,
     normalMap: soilNormal,
-    normalScale: new THREE.Vector2(0.78, 0.78),
+    normalScale: new THREE.Vector2(1.30, 1.30),
     bumpMap: soilNormal ? null : soilTexture,
-    bumpScale: 0.14,
-    roughness: 0.96
+    bumpScale: 0.19,
+    roughness: 0.985
   });
+  // Layer the Blender maps at three scales in world space to break up tiled patterns.
   terrainMaterial.onBeforeCompile = (shader) => {
+    shader.vertexShader = `attribute float trailOffset;
+      varying float regolithTrailOffset;
+    ` + shader.vertexShader.replace('#include <uv_vertex>', `#include <uv_vertex>
+      regolithTrailOffset = trailOffset;
+    `);
     const soilMap = THREE.ShaderChunk.map_fragment.replace('diffuseColor *= sampledDiffuseColor;', `
-      vec2 secondaryUv = mat2(0.29, 0.35, -0.35, 0.29) * vMapUv + vec2(0.23, 0.41);
-      sampledDiffuseColor.rgb = mix(sampledDiffuseColor.rgb, texture2D(map, secondaryUv).rgb, 0.42);
-      diffuseColor *= sampledDiffuseColor;
+      vec3 gravel = texture2D(map, regolithRotation * vMapUv * 3.2 + vec2(.73, .31)).rgb;
+      vec3 deposits = texture2D(map, regolithRotation * vMapUv * .27 + vec2(.19, .53)).rgb;
+      vec3 soil = (sampledDiffuseColor.rgb * .74 + gravel * .26) * (.58 + .83 * deposits);
+      diffuseColor *= vec4(soil, sampledDiffuseColor.a);
     `);
-    shader.fragmentShader = shader.fragmentShader.replace('#include <map_fragment>', soilMap + `
-      float roadSide = abs(vMapUv.y * 4.1);
-      float rutStrip = 1.0 - smoothstep(0.14, 0.34, abs(roadSide - 1.16));
-      float moonGray = dot(diffuseColor.rgb, vec3(0.2126, 0.7152, 0.0722));
-      diffuseColor.rgb = mix(vec3(moonGray), diffuseColor.rgb, 0.09);
-      diffuseColor.rgb *= 1.0 - 0.15 * rutStrip;
+    const soilNormals = THREE.ShaderChunk.normal_fragment_maps.replace('mapN.xy *= normalScale;', `
+      vec2 grit = texture2D(normalMap, regolithRotation * vNormalMapUv * 3.2 + vec2(.73, .31)).xy * 2.0 - 1.0;
+      mapN.xy = (mapN.xy + .46 * (grit * regolithRotation)) * normalScale;
     `);
+    shader.fragmentShader = `varying float regolithTrailOffset;
+      const mat2 regolithRotation = mat2(.80, .60, -.60, .80);
+    ` + shader.fragmentShader
+      .replace('#include <normal_fragment_maps>', soilNormals)
+      .replace('#include <map_fragment>', soilMap + `
+        float rut = 1.0 - smoothstep(.10, .28, abs(abs(regolithTrailOffset) - 1.16));
+        float dustGray = dot(diffuseColor.rgb, vec3(.2126, .7152, .0722));
+        diffuseColor.rgb = mix(vec3(dustGray), diffuseColor.rgb, .18) * (1.0 - .14 * rut);
+      `);
   };
   const rockGeometry = new THREE.IcosahedronGeometry(1, 2);
   const rockVertices = rockGeometry.attributes.position;
@@ -1034,7 +1148,23 @@
     }, (error) => console.warn('The Blender terrain rocks could not be loaded.', error));
   }
 
-  const rockMaterial = createSurfaceMaterial(0xaaa9ad, { flatShading: true, roughness: 0.94 });
+  const rockMaterial = createSurfaceMaterial(0x9b9ba0, { flatShading: true, roughness: 0.97 });
+  rockMaterial.onBeforeCompile = (shader) => {
+    shader.uniforms.rockGrain = { value: soilTexture };
+    shader.vertexShader = `varying vec3 rockSurface;\n` + shader.vertexShader
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        rockSurface = position;
+      `);
+    shader.fragmentShader = `uniform sampler2D rockGrain;
+      varying vec3 rockSurface;
+    ` + shader.fragmentShader.replace('#include <map_fragment>', `
+      vec2 grainUv = rockSurface.xy * 1.65 + rockSurface.z * vec2(.62, .38);
+      float grain = texture2D(rockGrain, grainUv).r;
+      float seam = sin(rockSurface.y * 18.0 + rockSurface.x * 5.0 + rockSurface.z * 3.5 + grain * 12.0);
+      float baseShade = mix(.69, 1.11, smoothstep(-.58, .20, rockSurface.y));
+      diffuseColor.rgb *= baseShade * (.57 + .85 * grain - .10 * smoothstep(.83, 1.0, seam));
+    `);
+  };
   const sceneryObject = new THREE.Object3D();
   const terrainTint = new THREE.Color();
   const landscapeRows = [-138, -120, -104, -90, -76, -64, -54, -45, -37, -30, -24, -19,
@@ -1113,9 +1243,9 @@
    */
   function createTerrainChunk(group, start) {
     const slices = terrainSlices;
-    const positions = [], normals = [], colors = [], uv = [], indices = [];
-    const roadColor = new THREE.Color(0xcdced1);
-    const fieldColor = new THREE.Color(0xc3c5cb);
+    const positions = [], normals = [], colors = [], uv = [], trailOffsets = [], indices = [];
+    const roadColor = new THREE.Color(0xd4d3d4);
+    const fieldColor = new THREE.Color(0xb8bcc5);
     const normal = new THREE.Vector3();
     for (const [row, z] of landscapeRows.entries()) {
       const edge = THREE.MathUtils.smoothstep(Math.abs(z), 2.35, 4.2);
@@ -1128,8 +1258,12 @@
         const y = getGroundHeight(x, z) - touchdown * touchdownGrooveDepth;
         const bend = getTrailCenter(x);
         const worldZ = z + bend;
-        const sediment = 0.91 + 0.11 * terrainNoise((x + 90) / 15.7, worldZ / 13.2)
-          + 0.06 * terrainNoise(x / 3.4, (worldZ + 12) / 2.9);
+        const slopeX = getGroundHeight(x - 0.36, worldZ - getTrailCenter(x - 0.36))
+          - getGroundHeight(x + 0.36, worldZ - getTrailCenter(x + 0.36));
+        const slopeZ = getGroundHeight(x, z - 0.36) - getGroundHeight(x, z + 0.36);
+        const exposedRock = edge * THREE.MathUtils.smoothstep(Math.hypot(slopeX, slopeZ), 0.22, 0.65);
+        const sediment = 0.94 + 0.17 * terrainNoise((x + 90) / 14.7, worldZ / 12.2)
+          + 0.092 * terrainNoise(x / 3.7, (worldZ + 12) / 3.3) - 0.20 * exposedRock;
         const dustPatch = getLooseDustAt(x, z);
         const strike = meteorCraters.get(Math.floor(x / meteorRegionLength));
         const freshDust = strike ? 1 - THREE.MathUtils.smoothstep(getMeteorCraterRadius(strike, x, worldZ), 0.18, 1.18) : 0;
@@ -1138,10 +1272,9 @@
             * (1 - freshDust * 0.35) * (1 - touchdown * touchdownGrooveShade));
         positions.push(localX, y, z + bend);
         colors.push(terrainTint.r, terrainTint.g, terrainTint.b);
-        uv.push(x / 4.1, z / 4.1);
-        normal.set(getGroundHeight(x - 0.36, z + bend - getTrailCenter(x - 0.36))
-          - getGroundHeight(x + 0.36, z + bend - getTrailCenter(x + 0.36)), 0.72,
-          getGroundHeight(x, z - 0.36) - getGroundHeight(x, z + 0.36)).normalize();
+        uv.push(x / 4.1, worldZ / 4.1);
+        trailOffsets.push(z);
+        normal.set(slopeX, 0.72, slopeZ).normalize();
         normals.push(normal.x, normal.y, normal.z);
         if (row === landscapeRows.length - 1 || col === slices) continue;
         const a = row * (slices + 1) + col;
@@ -1154,6 +1287,7 @@
     geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
     geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
     geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+    geometry.setAttribute('trailOffset', new THREE.Float32BufferAttribute(trailOffsets, 1));
     geometry.setIndex(indices);
     addMesh(geometry, terrainMaterial, group).receiveShadow = true;
     return geometry;
@@ -1193,11 +1327,12 @@
    */
   function createChunkRocks(group, start, index) {
     const mission = getMissionSiteForChunk(index);
-    const rockCount = 137 + Math.floor(76 * terrainCell(index, 924));
+    const rockCount = 173 + Math.floor(82 * terrainCell(index, 924));
     const rocks = rockVariants.map((geometry, i) => new THREE.InstancedMesh(
       geometry, rockMaterial, Math.ceil((rockCount - i) / rockVariants.length)));
     rocks.forEach((batch) => {
       batch.receiveShadow = true;
+      batch.castShadow = Math.abs(index - activeChunk) <= 1;
       group.add(batch);
     });
     let rockSeed = (Math.imul(index + 13, 0x9e3779b1) ^ 83916) >>> 0;
@@ -1210,8 +1345,8 @@
       const near = i > rockCount * 0.59;
       const z = (nextRockValue() < 0.51 ? -1 : 1) * (near
         ? 2.35 + nextRockValue() * 7 : 4.3 + nextRockValue() * 108);
-      const size = near ? 0.03 + nextRockValue() * 0.19
-        : 0.14 + Math.pow(nextRockValue(), 4) * 2.6;
+      const size = near ? 0.035 + Math.pow(nextRockValue(), 2.4) * 0.46
+        : 0.14 + Math.pow(nextRockValue(), 3.9) * 2.9;
       sceneryObject.position.set(x, getRenderedGroundHeight(x + start, z, start) + size * 0.12, z + getTrailCenter(x + start));
       sceneryObject.rotation.set(nextRockValue(), nextRockValue() * 6.3, nextRockValue());
       sceneryObject.scale.set(size, size * (0.43 + nextRockValue() * 0.54), size * (0.72 + nextRockValue() * 0.51));
@@ -1224,7 +1359,9 @@
       const variant = rocks[i % rocks.length];
       const instance = Math.floor(i / rocks.length);
       variant.setMatrixAt(instance, sceneryObject.matrix);
-      variant.setColorAt(instance, terrainTint.setScalar(0.54 + nextRockValue() * 0.42));
+      const pigment = nextRockValue();
+      variant.setColorAt(instance, terrainTint.setRGB(0.48 + pigment * 0.48,
+        0.50 + pigment * 0.46, 0.55 + pigment * 0.44));
     }
     return rocks;
   }
@@ -1575,132 +1712,189 @@
     }
   });
 
-  // Dust, battery pickups, and lunar landmarks.
-  const dustCount = 255;
+  // The same particle pool carries soft regolith puffs and sharp ballistic grit.
+  const dustCount = 448;
   const dustParticles = Array.from({ length: dustCount }, () => ({
-    life: 0, age: 0, vx: 0, vy: 0, vz: 0, opacity: 0, size: 1
+    life: 0, age: 0, vx: 0, vy: 0, vz: 0, opacity: 0, size: 1, grain: false
   }));
   const dustPositions = new THREE.BufferAttribute(new Float32Array(dustCount * 3), 3);
   const dustOpacity = new THREE.BufferAttribute(new Float32Array(dustCount), 1);
-  dustPositions.setUsage(THREE.DynamicDrawUsage);
-  dustOpacity.setUsage(THREE.DynamicDrawUsage);
   const dustSize = new THREE.BufferAttribute(new Float32Array(dustCount), 1);
-  dustSize.setUsage(THREE.DynamicDrawUsage);
+  const dustGrain = new THREE.BufferAttribute(new Float32Array(dustCount), 1);
+  const dustSeeds = Float32Array.from(dustParticles, (_, index) => terrainCell(index, 689));
+  for (const attribute of [dustPositions, dustOpacity, dustSize, dustGrain]) {
+    attribute.setUsage(THREE.DynamicDrawUsage);
+  }
   const dustGeometry = new THREE.BufferGeometry();
   dustGeometry.setAttribute('position', dustPositions);
   dustGeometry.setAttribute('opacity', dustOpacity);
   dustGeometry.setAttribute('particleScale', dustSize);
-  const dust = new THREE.Points(dustGeometry, new THREE.ShaderMaterial({
+  dustGeometry.setAttribute('grain', dustGrain);
+  dustGeometry.setAttribute('seed', new THREE.BufferAttribute(dustSeeds, 1));
+  const daylightDustColors = [new THREE.Color(0xece0d2), new THREE.Color(0x8e8a8d)];
+  const eclipseDustColors = [new THREE.Color(0xe1a073), new THREE.Color(0x835047)];
+  const tireDustMaterial = new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
-    uniforms: { pixelRatio: { value: renderer.getPixelRatio() } },
+    toneMapped: false,
+    fog: true,
+    uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog, {
+      viewportHeight: { value: 1 },
+      pixelRatio: { value: renderer.getPixelRatio() },
+      daylight: { value: 1 },
+      litDust: { value: daylightDustColors[0] },
+      shadedDust: { value: daylightDustColors[1] },
+      nightDust: { value: new THREE.Color(0x414b60) }
+    }]),
     vertexShader: `
       attribute float opacity;
       attribute float particleScale;
-      varying float particleOpacity;
+      attribute float grain;
+      attribute float seed;
+      uniform float viewportHeight;
       uniform float pixelRatio;
+      varying vec3 particle;
+      #include <fog_pars_vertex>
       void main() {
-        particleOpacity = opacity;
-        vec4 viewPosition = modelViewMatrix * vec4(position, 1.0);
-        gl_Position = projectionMatrix * viewPosition;
-        gl_PointSize = clamp(239.0 * particleScale * pixelRatio / max(1.0, -viewPosition.z), 1.5, 39.0);
+        particle = vec3(opacity, grain, seed);
+        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+        gl_Position = projectionMatrix * mvPosition;
+        float pixels = .5 * viewportHeight * projectionMatrix[1][1] * particleScale / max(1.0, -mvPosition.z);
+        gl_PointSize = opacity == 0.0 ? 1.0 : clamp(pixels, .9 * pixelRatio, mix(104.0, 4.2, grain) * pixelRatio);
+        #include <fog_vertex>
       }`,
     fragmentShader: `
-      varying float particleOpacity;
+      uniform float daylight;
+      uniform vec3 litDust;
+      uniform vec3 shadedDust;
+      uniform vec3 nightDust;
+      varying vec3 particle;
+      #include <fog_pars_fragment>
+
+      float dustHash(vec2 p) {
+        vec3 h = fract(p.xyx * .1031);
+        h += dot(h, h.yzx + 33.33);
+        return fract((h.x + h.y) * h.z);
+      }
+
+      float dustNoise(vec2 p) {
+        vec2 cell = floor(p), f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        return mix(mix(dustHash(cell), dustHash(cell + vec2(1, 0)), f.x),
+          mix(dustHash(cell + vec2(0, 1)), dustHash(cell + 1.0), f.x), f.y);
+      }
+
       void main() {
-        float edge = 1.0 - smoothstep(0.04, 0.48, length(gl_PointCoord - vec2(0.5)));
-        gl_FragColor = vec4(0.85, 0.86, 0.91, edge * edge * particleOpacity);
+        if (particle.x <= 0.0) discard;
+        vec2 uv = vec2(gl_PointCoord.x, 1.0 - gl_PointCoord.y) - .5;
+        float density;
+        float highlight;
+        if (particle.y > .5) {
+          density = 1.0 - smoothstep(.13, .49, length(uv * vec2(1.0, 1.20)));
+          highlight = .49 + particle.z * .50;
+        } else {
+          vec2 st = uv + particle.z * vec2(47.0, 61.0);
+          float billows = dustNoise(st * 5.5);
+          float fineDust = dustNoise(st * 14.0);
+          float radius = length((uv + vec2(.11, -.06) * (billows - .5)) * vec2(1.07, 1.38));
+          float edge = 1.0 - smoothstep(.055, .36 + .13 * billows, radius);
+          density = edge * (.35 + .45 * billows + .20 * fineDust);
+          highlight = clamp(.49 + .70 * uv.y + .27 * uv.x + .27 * billows, 0.0, 1.0);
+        }
+        vec3 color = mix(nightDust, mix(shadedDust, litDust, highlight), daylight);
+        gl_FragColor = vec4(color, particle.x * density);
+        #include <colorspace_fragment>
+        #include <fog_fragment>
       }`
-  }));
+  });
+  const dust = new THREE.Points(dustGeometry, tireDustMaterial);
   dust.visible = !reducedMotion;
   dust.frustumCulled = false;
   scene.add(dust);
   let dustIndex = 0;
   let dustBudget = 0;
 
-  /**
-   * Clear dust without allocating a new particle mesh.
-   */
+  /** Clear the effect without reallocating its geometry. */
   function resetDustParticles() {
     for (const particle of dustParticles) particle.life = 0;
     dustOpacity.array.fill(0);
     dustOpacity.needsUpdate = true;
     dustBudget = 0;
+    dustIndex = 0;
   }
 
   /**
-   * Reuse a dust particle at the given world position.
-   * @param {number} x - World X position.
-   * @param {number} y - World Y position.
-   * @param {number} z - World Z position.
-   * @returns {object} Particle state ready to initialize.
+   * Eject grit or a puff of regolith from a loaded tire's contact patch.
+   * @param {number} axleX - Axle position on the route in meters.
+   * @param {number} lateral - Tire offset from the trail center in meters.
+   * @param {number} direction - Forward (1) or reverse (-1).
+   * @param {number} strength - Extra kick from slip or impact.
+   * @param {boolean} landing - Whether the tire has just touched down.
    */
-  function startDustParticle(x, y, z) {
+  function emitTireDust(axleX, lateral, direction, strength, landing) {
+    const grain = nextSceneryRandom() < 0.32 + 0.19 * strength;
+    const x = axleX - direction * ((landing ? 0.12 : 0.37) + 0.40 * nextSceneryRandom());
+    const z = lateral + (nextSceneryRandom() - 0.5) * wheelRadius * 0.65;
     const particle = dustParticles[dustIndex];
-    dustPositions.setXYZ(dustIndex, x, y, z);
+    dustPositions.setXYZ(dustIndex, x, getGroundHeight(x, z) + (grain ? 0.09 : 0.17), getTrailCenter(x) + z);
+    dustGrain.setX(dustIndex, Number(grain));
     dustIndex = (dustIndex + 1) % dustCount;
+    const spread = nextSceneryRandom();
     particle.age = 0;
-    return particle;
+    particle.grain = grain;
+    particle.vx = -direction * (0.8 + spread * (2.55 + 2.1 * strength)) + state.speed * 0.10;
+    particle.vy = grain ? 0.75 + spread * (1.65 + 0.98 * strength)
+      : 0.58 + spread * (0.80 + 0.60 * strength);
+    particle.vz = Math.sign(lateral) * (nextSceneryRandom() * (0.67 + 1.65 * strength) + 0.15);
+    particle.life = grain ? 0.46 + 0.70 * spread : 0.80 + 0.90 * spread;
+    particle.opacity = grain ? 0.73 + 0.24 * strength : 0.39 + 0.19 * strength;
+    particle.size = grain ? 0.024 + nextSceneryRandom() * 0.058
+      : 0.91 + nextSceneryRandom() * 1.42 + 0.51 * strength;
   }
 
   /**
-   * Kick a low burst of regolith out from both tires on a landing axle.
+   * Kick dust out under both tires as their axle lands.
    * @param {number} x - Landing axle position along the track.
    * @param {number} strength - Normalized impact force.
    */
   function emitLandingDust(x, strength) {
     if (reducedMotion) return;
     const direction = Math.sign(state.speed) || 1;
-    const count = 9 + Math.round(8 * strength);
+    const count = 14 + Math.round(15 * strength);
     for (const lateral of wheelOffsets) {
-      const side = Math.sign(lateral);
-      for (let i = 0; i < count; i++) {
-        const scatterX = x - direction * (0.05 + 0.40 * nextSceneryRandom());
-        const scatterZ = lateral + (nextSceneryRandom() - 0.5) * 0.29;
-        const y = getGroundHeight(scatterX, scatterZ) + 0.062;
-        const particle = startDustParticle(scatterX, y, getTrailCenter(scatterX) + scatterZ);
-        particle.vx = state.speed * 0.12 - direction * (0.55 + 2.25 * nextSceneryRandom());
-        particle.vy = 0.55 + nextSceneryRandom() * (0.88 + strength * 0.74);
-        particle.vz = side * (0.52 + 1.65 * nextSceneryRandom() + strength * 0.51);
-        particle.life = 0.53 + 0.67 * nextSceneryRandom();
-        particle.opacity = 0.37 + strength * 0.12;
-        particle.size = 1.35 + nextSceneryRandom() * 0.72;
-      }
+      for (let i = 0; i < count; i++) emitTireDust(x, lateral, direction, 0.30 + strength * 0.70, true);
     }
   }
 
   /**
-   * Emit and advance dust behind the rover.
+   * Emit from loaded tires and follow lunar gravity until the regolith hits the ground.
    * @param {number} dt - Elapsed render time in seconds.
    */
   function updateDustParticles(dt) {
     if (reducedMotion) return;
     const slip = wheelMotion.slip;
-    const direction = slip > 0.05 ? wheelMotion.direction : Math.sign(state.speed) || 1;
-    const axle = direction < 0 ? 1 : 0;
-    const kick = Math.min(1, support[axle].force / suspensionGravity);
-    const rollingDust = kick * Math.max(0, Math.abs(state.speed) - 1.5) * (2.35 + Math.abs(ride.motor) * 2.0);
-    const rearLoad = support[0].force;
-    const totalLoad = rearLoad + support[1].force;
-    const spinDust = 148 * slip * Math.min(1, totalLoad / suspensionGravity);
-    dustBudget += dt * (rollingDust + spinDust);
+    const direction = (slip > 0.05 ? wheelMotion.direction : Math.sign(state.speed)) || 1;
+    const trailingAxle = direction > 0 ? 0 : 1;
+    const trailingLoad = support[trailingAxle].force;
+    const leadingLoad = support[1 - trailingAxle].force;
+    const rollLoad = trailingLoad + 0.54 * leadingLoad;
+    const totalLoad = trailingLoad + leadingLoad;
+    const rolling = Math.min(1, rollLoad / suspensionGravity);
+    const rollingDust = rolling * Math.max(0, Math.abs(state.speed) - 0.42)
+      * (5.4 + Math.abs(ride.motor) * 2.6 + 2.3 * ride.looseDust);
+    const spinDust = 162 * slip * Math.min(1, totalLoad / suspensionGravity);
+    const emission = rollingDust + spinDust;
+    dustBudget += dt * emission;
     while (dustBudget >= 1) {
-      const fromSpin = spinDust > 0 && nextSceneryRandom() * (rollingDust + spinDust) < spinDust;
-      const emittingAxle = fromSpin ? (nextSceneryRandom() * totalLoad < rearLoad ? 0 : 1) : axle;
-      const burst = fromSpin ? slip : 0;
-      const x = state.distance + axlePositions[emittingAxle] - direction * (0.42 + 0.25 * burst * nextSceneryRandom());
-      const side = nextSceneryRandom() < 0.5 ? -1 : 1;
-      const lateral = side * (1.0 + 0.35 * nextSceneryRandom());
-      const z = getTrailCenter(x) + lateral;
-      const particle = startDustParticle(x, getGroundHeight(x, lateral) + 0.14, z);
-      particle.vx = -direction * (0.8 + nextSceneryRandom() * (3.3 + 2.0 * burst)) + state.speed * 0.13;
-      particle.vy = 0.54 + nextSceneryRandom() * (1.37 + 0.68 * burst);
-      particle.vz = side * (0.06 + nextSceneryRandom() * (0.72 + 0.65 * burst));
-      particle.life = 0.52 + nextSceneryRandom() * (0.8 + 0.25 * burst);
-      particle.opacity = 0.28 + 0.24 * burst;
-      particle.size = 1 + 0.55 * burst;
+      const spinning = nextSceneryRandom() * emission < spinDust;
+      const axle = nextSceneryRandom() * (spinning ? totalLoad : rollLoad) < trailingLoad
+        ? trailingAxle : 1 - trailingAxle;
+      const lateral = wheelOffsets[nextSceneryRandom() < 0.5 ? 0 : 1];
+      emitTireDust(state.distance + axlePositions[axle] * Math.cos(ride.pitch), lateral, direction,
+        spinning ? 0.36 + 0.64 * slip : 0.05 + 0.16 * ride.looseDust, false);
       dustBudget--;
     }
+
     for (let i = 0; i < dustCount; i++) {
       const p = dustParticles[i];
       if (p.age >= p.life) {
@@ -1715,10 +1909,12 @@
       if (y < getGroundHeight(x, z - getTrailCenter(x))) p.age = p.life;
       dustPositions.setXYZ(i, x, y, z);
       const progress = Math.min(1, p.age / p.life);
-      dustOpacity.setX(i, p.opacity * (1 - progress));
-      dustSize.setX(i, p.size * (1 + 0.42 * progress));
+      const fadeIn = p.grain ? 1 : THREE.MathUtils.smoothstep(progress, 0, 0.11);
+      const fadeOut = 1 - THREE.MathUtils.smoothstep(progress, 0.20, 1);
+      dustOpacity.setX(i, p.opacity * fadeIn * fadeOut);
+      dustSize.setX(i, p.size * (p.grain ? 1 : 0.64 + progress * 0.86));
     }
-    dustPositions.needsUpdate = dustOpacity.needsUpdate = dustSize.needsUpdate = true;
+    dustPositions.needsUpdate = dustOpacity.needsUpdate = dustSize.needsUpdate = dustGrain.needsUpdate = true;
   }
 
   // Reuse a fixed number of pickup models as the next packs come into range.
@@ -2290,6 +2486,7 @@
   const stormTint = new THREE.Color();
   const dustDay = new THREE.Color(0xc3babc);
   const dustNight = new THREE.Color(0x475671);
+  const dustEclipse = new THREE.Color(0xa56348);
   const stormCount = 172;
   const stormGeometry = new THREE.BufferGeometry();
   const stormCoords = new THREE.BufferAttribute(new Float32Array(stormCount * 3), 3);
@@ -2348,11 +2545,11 @@
   }
 
   /** Apply localized fog and animate low drifts of dust across the route. */
-  function updateDustStorm(distance, seconds, darkness) {
+  function updateDustStorm(distance, seconds, darkness, eclipse) {
     const strength = getDustStormAt(distance);
-    scene.fog.near = THREE.MathUtils.lerp(89, 9, strength);
-    scene.fog.far = THREE.MathUtils.lerp(460, 48, strength);
-    stormTint.copy(dustDay).lerp(dustNight, darkness);
+    scene.fog.near = THREE.MathUtils.lerp(clearFog.near, 9, strength);
+    scene.fog.far = THREE.MathUtils.lerp(clearFog.far, 48, strength);
+    stormTint.copy(dustDay).lerp(dustEclipse, eclipse).lerp(dustNight, darkness);
     scene.fog.color.lerp(stormTint, strength * 0.86);
     skyMaterial.uniforms.brightness.value = (1 - 0.36 * darkness) * (1 - 0.32 * strength);
     stormCloud.visible = strength > 0.01 && !reducedMotion;
@@ -2376,15 +2573,35 @@
    * Blend sunlight and local lights through the repeating daylight cycle.
    * @param {number} distance - Distance along the route.
    * @param {number} center - World Z position of the trail.
+   * @param {number} phase - Meters into the current lighting cycle.
+   * @param {number} darkness - Polar shadow strength.
+   * @param {number} eclipse - Earth shadow strength.
    */
-  function updateLunarLighting(distance, center) {
-    const darkness = getPolarShadow(distance);
+  function updateLunarLighting(distance, center, phase, darkness, eclipse) {
+    const { ingress, end } = lightCycle.eclipse;
+    const transit = THREE.MathUtils.smoothstep(phase, ingress, end);
+    const eclipseSky = skyMaterial.uniforms;
+    eclipseSky.eclipse.value = eclipse;
+    eclipseSky.eclipseVisibility.value = THREE.MathUtils.smoothstep(phase, ingress, ingress + 50)
+      * (1 - THREE.MathUtils.smoothstep(phase, end - 55, end));
+    eclipseSky.sunOffset.value = THREE.MathUtils.lerp(-0.135, 0.135, transit);
+
     updateSaucerSearchlights(distance, darkness);
-    sun.intensity = 3.12 * (1 - darkness);
-    fill.intensity = 0.59 * (1 - darkness);
-    sky.intensity = THREE.MathUtils.lerp(1.56, 0.21, darkness);
-    scene.fog.color.copy(dayFog).lerp(nightFog, darkness);
-    headbeam.intensity = 162 * darkness * darkness;
+    sun.color.copy(daySunColor).lerp(copperSunColor, eclipse);
+    fill.color.copy(dayFillColor).lerp(copperFillColor, eclipse);
+    sky.color.copy(daySkyColor).lerp(copperSkyColor, eclipse);
+    sky.groundColor.copy(dayGroundColor).lerp(copperGroundColor, eclipse);
+    sun.intensity = THREE.MathUtils.lerp(3.32, 1.08, eclipse) * (1 - darkness);
+    fill.intensity = THREE.MathUtils.lerp(0.66, 0.38, eclipse) * (1 - darkness);
+    sky.intensity = THREE.MathUtils.lerp(THREE.MathUtils.lerp(1.03, 0.80, eclipse), 0.21, darkness);
+    scene.fog.color.copy(dayFog).lerp(eclipseFog, eclipse).lerp(nightFog, darkness);
+    const dustLight = tireDustMaterial.uniforms;
+    dustLight.daylight.value = 1 - darkness;
+    dustLight.litDust.value.copy(daylightDustColors[0]).lerp(eclipseDustColors[0], eclipse);
+    dustLight.shadedDust.value.copy(daylightDustColors[1]).lerp(eclipseDustColors[1], eclipse);
+
+    const visibilityLoss = Math.max(darkness, eclipse * 0.23);
+    headbeam.intensity = 162 * visibilityLoss * visibilityLoss;
     beamOrigin.set(2.03, 0.54, 0);
     headbeam.position.copy(body.localToWorld(beamOrigin));
     const beamX = distance + 11;
@@ -2498,7 +2715,10 @@
     if (current === activeChunk) return;
     activeChunk = current;
     for (const [index, chunk] of chunks) {
-      if (index >= current - 1 && index <= current + 5) continue;
+      if (index >= current - 1 && index <= current + 5) {
+        for (const rockBatch of chunk.rocks) rockBatch.castShadow = Math.abs(index - current) <= 1;
+        continue;
+      }
       scene.remove(chunk.group);
       chunk.terrain.dispose();
       chunk.tracks?.dispose();
@@ -3050,6 +3270,7 @@
     camera.zoom = touchLayout.matches ? 0.52 : 1;
     camera.updateProjectionMatrix();
     renderer.setSize(width, screenHeight, false);
+    tireDustMaterial.uniforms.viewportHeight.value = renderer.domElement.height;
   }
   new ResizeObserver(resizeGameViewport).observe(game);
   touchLayout.addEventListener('change', resizeGameViewport);
@@ -3087,7 +3308,8 @@
     releaseDriveInputs();
     setRunPresentation(false);
     stopRadioMessage();
-    lastSouthPoleWarningCycle = -1;
+    lastSouthPoleWarning = -1;
+    lastEclipseBriefing = -1;
     heardMissionBriefings.clear();
     fullRoverAirtime = 0;
     lowGravityAfter = 0;
@@ -3271,14 +3493,17 @@
       const nearby = missionSites.find((site) => Math.abs(state.distance - site.x) < 19);
       const phase = getLightingPhase(state.distance);
       const shadow = getPolarShadow(state.distance);
+      const eclipse = getEclipseStrength(phase);
       if (state.speed < -0.8) {
         setHudMessage(wheelMotion.direction < 0 ? 'Reversing.' : 'Rolling back downhill. Hold to climb.');
       } else if (nearby) setHudMessage(nearby.title);
+      else if (eclipse >= 0.99) setHudMessage('Total lunar eclipse · Earth’s shadow.');
+      else if (eclipse > 0.20) setHudMessage('Lunar eclipse · crossing Earth’s shadow.');
       else if (getDustStormAt(state.distance) > 0.43) setHudMessage('Dust storm · low visibility.');
       else if (ride.looseDust > 0.27) setHudMessage('Crater floor · loose regolith reduces traction.');
       else if (state.distance >= 320 && state.distance < 570) setHudMessage('Wider gaps between packs. Coast downhill to save charge.');
       else if (shadow >= 0.985) setHudMessage('Deep lunar shadow · headlights on.');
-      else if (shadow > 0.23 && phase >= lightCycle.dawnStart) setHudMessage('Sunlight is returning.');
+      else if (shadow > 0.23 && phase >= getPolarNight(phase).dawn) setHudMessage('Sunlight is returning.');
       else if (shadow > 0.23) setHudMessage('The light is fading. Headlights are coming on.');
       else setHudMessage('Coast down hills to conserve battery.');
     }
@@ -3350,7 +3575,7 @@
     position.set(cameraAim.x - Math.sin(azimuth) * radius, elevation, cameraAim.z + Math.cos(azimuth) * radius);
   }
 
-  const cameraSightlineSamples = [0.18, 0.32, 0.50, 0.68, 0.86];
+  const cameraSightlineSamples = [0.14, 0.22, 0.32, 0.42, 0.52, 0.63, 0.74, 0.85, 0.94];
 
   /**
    * Raise the orbit above ridges that would block the view of the rover.
@@ -3360,13 +3585,14 @@
    * @returns {number} Minimum camera elevation along the sightline.
    */
   function getCameraSightlineHeight(x, center, groundY) {
-    const sightY = Math.max(groundY + 0.78, ride.y - 0.15);
+    const sightY = Math.max(groundY + 0.38, ride.y - 0.50);
     let elevation = camera.position.y;
     for (const fraction of cameraSightlineSamples) {
       const sampleX = THREE.MathUtils.lerp(x, camera.position.x, fraction);
       const sampleZ = THREE.MathUtils.lerp(center, camera.position.z, fraction);
-      const surface = getGroundHeight(sampleX, sampleZ - getTrailCenter(sampleX));
-      elevation = Math.max(elevation, sightY + (surface + 0.42 - sightY) / fraction);
+      const chunkStart = Math.floor(sampleX / chunkLength) * chunkLength;
+      const surface = getRenderedGroundHeight(sampleX, sampleZ - getTrailCenter(sampleX), chunkStart);
+      elevation = Math.max(elevation, sightY + (surface + 0.68 - sightY) / fraction);
     }
     return elevation;
   }
@@ -3377,8 +3603,9 @@
    * @param {number} groundY - Ground height at the rover.
    * @param {number} center - World Z position of the trail.
    * @param {number} dt - Elapsed frame time in seconds.
+   * @param {number} eclipse - Earth shadow strength.
    */
-  function updateDrivingCamera(x, groundY, center, dt) {
+  function updateDrivingCamera(x, groundY, center, dt, eclipse) {
     const rideCameraY = ride.y - wheelRadius - restExtension;
     const lift = Math.max(0, rideCameraY - groundY);
     const cameraTarget = groundY + lift * 0.94;
@@ -3416,7 +3643,11 @@
       : missionSites.find((site) => getMissionCameraWeight(x - site.x) > 0);
     const missionWeight = mission ? getMissionCameraWeight(x - mission.x) : 0;
     const drivingFov = THREE.MathUtils.lerp(getDrivingFieldOfView(portrait), portrait ? 51 : 43, rearView);
-    const fieldOfView = THREE.MathUtils.lerp(drivingFov, portrait ? 52 : 41, missionWeight);
+    const eclipseView = sideView && !reducedMotion
+      ? THREE.MathUtils.smoothstep(eclipse, 0.10, 0.74) * (1 - nightOrbit) * (1 - missionWeight)
+      : 0;
+    const fieldOfView = THREE.MathUtils.lerp(drivingFov, portrait ? 52 : 41, missionWeight)
+      + (portrait ? 2 : 10) * eclipseView;
     if (camera.fov !== fieldOfView) {
       camera.fov = fieldOfView;
       camera.updateProjectionMatrix();
@@ -3425,12 +3656,20 @@
       frameMissionSite(mission, missionWeight, portrait, x, center, craterViewLift);
     }
     const position = camera.position;
+    position.y += 4.8 * eclipseView;
     const cameraFloor = getGroundHeight(position.x, position.z - getTrailCenter(position.x));
     position.y = Math.max(position.y, cameraFloor + (sideView ? 2.2 : 1.95));
-    if (nightOrbit > 0 && missionWeight < 1) {
-      const clearance = getCameraSightlineHeight(x, center, groundY);
-      const clearanceWeight = THREE.MathUtils.smoothstep(nightOrbit, 0, 0.45) * (1 - missionWeight);
-      position.y = THREE.MathUtils.lerp(position.y, clearance, clearanceWeight);
+    position.y = getCameraSightlineHeight(x, center, groundY);
+    if (eclipseView > 0) {
+      // Keep the rover in view while allowing room above the horizon for Earth's limb.
+      const span = Math.hypot(cameraAim.x - position.x, cameraAim.z - position.z);
+      const halfFov = THREE.MathUtils.degToRad(camera.getEffectiveFOV() * 0.5);
+      const pitch = earthLatitude - Math.atan(0.40 * Math.tan(halfFov));
+      const skyAim = position.y + span * Math.tan(pitch);
+      const roverSpan = Math.hypot(x - position.x, center - position.z);
+      const roverPitch = Math.atan2(ride.y + 0.38 - position.y, roverSpan);
+      const roverLimit = position.y + span * Math.tan(roverPitch + Math.atan(0.68 * Math.tan(halfFov)));
+      cameraAim.y += THREE.MathUtils.clamp(Math.min(skyAim, roverLimit) - cameraAim.y, 0, 8) * eclipseView;
     }
     applyMeteorCameraShake(x);
     camera.lookAt(cameraAim);
@@ -3490,13 +3729,17 @@
     updateWorldChunks();
     updateMeteorStrike(dt, seconds * 1000);
     animateEncounters(seconds);
-    sun.position.set(x + 14, y + 11, center - 12);
+    const phase = getLightingPhase(x);
+    const darkness = getPolarShadow(x);
+    const eclipse = getEclipseStrength(phase);
+    sun.position.set(x + THREE.MathUtils.lerp(19, 27 * earthBearing.x, eclipse),
+      y + THREE.MathUtils.lerp(10.5, 8.6, eclipse), center + THREE.MathUtils.lerp(-13, 27 * earthBearing.z, eclipse));
     sun.target.position.set(x, y, center);
     fill.position.set(x - 9, y + 5, center + 11);
     fill.target.position.set(x, y, center);
-    updateLunarLighting(x, center);
-    updateDustStorm(x, seconds, getPolarShadow(x));
-    updateDrivingCamera(x, y, center, dt);
+    updateLunarLighting(x, center, phase, darkness, eclipse);
+    updateDustStorm(x, seconds, darkness, eclipse);
+    updateDrivingCamera(x, y, center, dt, eclipse);
     updateDustParticles(dt);
     renderer.render(scene, camera);
   }
@@ -3523,7 +3766,7 @@
    * @param {number} now - Animation clock in milliseconds.
    */
   function animateFrame(now) {
-    let dt = Math.min((now - previous) / 1000, 0.15);
+    let dt = THREE.MathUtils.clamp((now - previous) / 1000, 0, 0.15);
     previous = now;
     if (running && !document.hidden) {
       const drawDelta = dt;
