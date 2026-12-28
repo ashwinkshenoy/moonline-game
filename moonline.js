@@ -600,7 +600,7 @@
   const springRate = 18;
   const restExtension = springReach - suspensionGravity / (2 * springRate);
   const ride = {
-    y: 0, verticalSpeed: 0, pitch: 0, pitchSpeed: 0, motor: 0, traction: 1, slopePull: 0, looseDust: 0
+    y: 0, verticalSpeed: 0, pitch: 0, pitchSpeed: 0, roll: 0, rollSpeed: 0, motor: 0, traction: 1, slopePull: 0, looseDust: 0
   };
   const support = axlePositions.map(() => ({ force: 0, gap: 0, closingSpeed: 0, airtime: 0 }));
   let cameraHeight = 0;
@@ -939,7 +939,12 @@
     const crater = getRouteCrater(x);
     const radius = crater ? getCraterRadiusAt(crater, x, z) : 1.18;
     const impact = crater ? shapeCrater(radius, crater.depth, crater.rim) : 0;
-    if (offRoad === 0) return roadY + impact - 0.050 * rut;
+    // Stagger the wheel paths so opposite corners meet bumps at different times.
+    const trackBlend = THREE.MathUtils.smoothstep(Math.abs(z), 0.3, 0.95) * (1 - offRoad);
+    const stagger = z < 0 ? 0 : 1.17;
+    const articulation = trackBlend * THREE.MathUtils.smoothstep(x, 22, 44)
+      * (0.39 * getReliefBand(x / 5.8 + stagger, 622) + 0.17 * getReliefBand(x / 2.75 + stagger, 897));
+    if (offRoad === 0) return roadY + impact + articulation - 0.050 * rut;
     const worldZ = z + getTrailCenter(x);
     const warp = 6.5 * terrainNoise(x / 35, worldZ / 33);
     const ridge = 8.4 * terrainNoise((x + 523 + warp) / 45, (worldZ - 183) / 49);
@@ -959,7 +964,7 @@
     const sideBank = THREE.MathUtils.lerp(naturalGround, Math.min(naturalGround, lowBank), foreground);
     const meteorCrater = meteorCraters.get(Math.floor(x / meteorRegionLength));
     const meteorRelief = meteorCrater ? getMeteorCraterRelief(meteorCrater, x, worldZ) : 0;
-    return sideBank + impact + meteorRelief - 0.050 * rut;
+    return sideBank + impact + meteorRelief + articulation - 0.050 * rut;
   }
 
   /**
@@ -1127,7 +1132,8 @@
     const soilMap = THREE.ShaderChunk.map_fragment.replace('diffuseColor *= sampledDiffuseColor;', `
       vec3 gravel = texture2D(map, regolithRotation * vMapUv * 3.2 + vec2(.73, .31)).rgb;
       vec3 deposits = texture2D(map, regolithRotation * vMapUv * .27 + vec2(.19, .53)).rgb;
-      vec3 soil = (sampledDiffuseColor.rgb * .74 + gravel * .26) * (.58 + .83 * deposits);
+      float depositMix = smoothstep(.27, .67, deposits.r);
+      vec3 soil = mix(sampledDiffuseColor.rgb, gravel, .14 + .28 * depositMix) * (.58 + .83 * deposits);
       diffuseColor *= vec4(soil, sampledDiffuseColor.a);
     `);
     const soilNormals = THREE.ShaderChunk.normal_fragment_maps.replace('mapN.xy *= normalScale;', `
@@ -1138,6 +1144,12 @@
       const mat2 regolithRotation = mat2(.80, .60, -.60, .80);
     ` + shader.fragmentShader
       .replace('#include <normal_fragment_maps>', soilNormals)
+      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+        // Packed wheel tracks polish the dust slightly, while loose grit stays matte.
+        float compacted = 1.0 - smoothstep(.10, .29, abs(abs(regolithTrailOffset) - 1.16));
+        float mineral = texture2D(map, regolithRotation * vMapUv * .27 + vec2(.19,.53)).r;
+        roughnessFactor = clamp(roughnessFactor - .10 * compacted - .14 * mineral, .72, 1.0);
+      `)
       .replace('#include <map_fragment>', soilMap + `
         float rut = 1.0 - smoothstep(.10, .28, abs(abs(regolithTrailOffset) - 1.16));
         float dustGray = dot(diffuseColor.rgb, vec3(.2126, .7152, .0722));
@@ -1401,6 +1413,25 @@
 
   // Rover chassis, tires, and suspension.
   const rover = new THREE.Group();
+  const wheelContactShadows = [];
+  const contactShadowGeometry = new THREE.PlaneGeometry(1.25, 0.85).rotateX(-Math.PI / 2);
+  const contactShadowMaterial = new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false,
+    uniforms: { opacity: { value: 0 } },
+    vertexShader: `
+      varying vec2 contactUv;
+      void main() {
+        contactUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }`,
+    fragmentShader: `
+      varying vec2 contactUv;
+      uniform float opacity;
+      void main() {
+        float falloff = 1.0 - smoothstep(.08, .49, length(contactUv - .5));
+        gl_FragColor = vec4(.025, .020, .018, opacity * falloff * falloff);
+      }`
+  });
   const body = new THREE.Group();
   const rearBatteryMount = new THREE.Group();
   rearBatteryMount.position.set(-1.59, 1.21, 0);
@@ -1664,14 +1695,25 @@
     return getGroundHeight(x, z) + wheelRadius * Math.hypot(1, gradient);
   }
 
+  function getTireContact(x, center, lever, z, yawCosine, yawSine) {
+    const trackX = x + lever * yawCosine + z * yawSine;
+    const worldZ = center - lever * yawSine + z * yawCosine;
+    const lateral = worldZ - getTrailCenter(trackX);
+    const start = Math.floor(trackX / chunkLength) * chunkLength;
+    const surface = getRenderedGroundHeight(trackX, lateral, start);
+    const grade = getTrailGrade(trackX);
+    return { trackX, worldZ, lateral, surface, grade, height: surface + wheelRadius * Math.hypot(1, grade) };
+  }
+
   function resetSuspension() {
-    const rear = getWheelContactHeight(axlePositions[0]);
-    const front = getWheelContactHeight(axlePositions[1]);
+    const [rear, front] = axlePositions.map((axle) =>
+      wheelOffsets.reduce((height, z) => height + getWheelContactHeight(axle, getTrailGrade(axle), z), 0) / wheelOffsets.length);
     const pitch = Math.atan2(front - rear, axlePositions[1] - axlePositions[0]);
     Object.assign(ride, {
       y: (rear + front) * 0.5 + restExtension, verticalSpeed: 0,
-      pitch, pitchSpeed: 0, motor: 0, traction: 1
+      pitch, pitchSpeed: 0, roll: 0, rollSpeed: 0, motor: 0, traction: 1
     });
+    body.rotation.x = 0;
     cameraHeight = getTrailHeight(0);
     updateSuspension(0);
   }
@@ -1685,38 +1727,56 @@
     let torque = 0;
     let slopeLoad = 0;
     let dustLoad = 0;
+    const x = state.distance;
+    const center = getTrailCenter(x);
+    const heading = Math.atan2(getTrailCenter(x + 0.6) - getTrailCenter(x - 0.6), 1.2);
+    const yawCosine = Math.cos(heading), yawSine = -Math.sin(heading);
+    let rollTorque = 0;
     let minimumY = -Infinity;
     const pitchSine = Math.sin(ride.pitch);
     const pitchCosine = Math.cos(ride.pitch);
     for (const [i, axle] of axlePositions.entries()) {
       const lever = axle * pitchCosine;
-      const trackX = state.distance + lever;
-      const grade = getTrailGrade(trackX);
+      const grade = getTrailGrade(x + lever);
       const axleHeight = axle * pitchSine;
       const axleSpeed = ride.verticalSpeed + lever * ride.pitchSpeed;
-      const closingSpeed = grade * state.speed - axleSpeed;
+      const contactSpeed = state.speed - axleHeight * ride.pitchSpeed;
+      let axleClosingSpeed = -Infinity;
       let axleLoad = 0;
       let gap = Infinity;
       for (const z of wheelOffsets) {
-        const trackY = getWheelContactHeight(trackX, grade, z);
-        const extension = ride.y + axleHeight - trackY;
+        const contact = getTireContact(x, center, lever, z, yawCosine, yawSine);
+        const trackY = contact.height;
+        const closingSpeed = contact.grade * contactSpeed - axleSpeed
+          + z * Math.cos(ride.roll) * ride.rollSpeed;
+        axleClosingSpeed = Math.max(axleClosingSpeed, closingSpeed);
+        const mountHeight = axleHeight - z * Math.sin(ride.roll);
+        const extension = ride.y + mountHeight - trackY;
         const compression = springReach - extension;
         gap = Math.min(gap, -compression);
         if (compression > 0) {
-          const load = THREE.MathUtils.clamp(springRate * compression + 3.7 * closingSpeed, 0, 35) * 0.5;
+          const damping = closingSpeed > 0 ? 3.7 : 4.4;
+          const bumpStop = Math.max(0, compression - springReach * 0.74);
+          const load = THREE.MathUtils.clamp(springRate * compression + damping * closingSpeed
+            + 38 * bumpStop * bumpStop, 0, 35) * 0.5;
           axleLoad += load;
-          dustLoad += load * getLooseDustAt(trackX, z);
+          rollTorque -= z * load;
+          dustLoad += load * getLooseDustAt(contact.trackX, contact.lateral);
         }
-        minimumY = Math.max(minimumY, trackY - axleHeight + 0.045);
+        minimumY = Math.max(minimumY, trackY - mountHeight + 0.045);
       }
       support[i].force = axleLoad;
       support[i].gap = gap;
-      support[i].closingSpeed = closingSpeed;
+      support[i].closingSpeed = axleClosingSpeed;
       force += axleLoad;
       torque += axleLoad * lever;
       slopeLoad -= axleLoad * grade / Math.hypot(1, grade);
     }
     ride.traction = THREE.MathUtils.clamp(force / suspensionGravity, 0, 1);
+    ride.rollSpeed += (rollTorque / 1.65 - ride.rollSpeed * 1.8) * dt;
+    const nextRoll = ride.roll + ride.rollSpeed * dt;
+    ride.roll = THREE.MathUtils.clamp(nextRoll, -.30, .30);
+    if (nextRoll !== ride.roll) ride.rollSpeed = 0;
     ride.slopePull = suspensionGravity * slopeLoad / Math.max(force, suspensionGravity);
     ride.looseDust = force > 0 ? dustLoad / force : 0;
     ride.verticalSpeed += (force - suspensionGravity) * dt;
@@ -3777,14 +3837,30 @@
     updateBatteryPickup(seconds);
     const pitchCosine = Math.cos(ride.pitch);
     const pitchSine = Math.sin(ride.pitch);
-    for (const { wheel, shock, x: offset, z } of wheels) {
+    const yawCosine = Math.cos(rover.rotation.y);
+    const yawSine = Math.sin(rover.rotation.y);
+    body.rotation.x = ride.roll;
+    for (const [index, { wheel, x: offset, z }] of wheels.entries()) {
       const lever = offset * pitchCosine;
-      const groundContact = getWheelContactHeight(x + lever, getTrailGrade(x + lever), z);
-      const suspensionReach = ride.y + offset * pitchSine - springReach;
+      const contact = getTireContact(x, center, lever, z, yawCosine, yawSine);
+      const groundContact = contact.height;
+      const suspensionReach = ride.y + offset * pitchSine - z * Math.sin(ride.roll) - springReach;
       wheel.position.set(lever, Math.max(groundContact, suspensionReach), z);
       wheel.rotation.z = wheelMotion.angle;
-      armTop.set(lever - 0.14, ride.y + offset * pitchSine + 0.13, z * 0.68);
-      armBottom.set(lever + 0.12, wheel.position.y + 0.015, z * 0.83);
+
+      let shadow = wheelContactShadows[index];
+      if (!shadow) {
+        shadow = addMesh(contactShadowGeometry, contactShadowMaterial.clone(), scene);
+        wheelContactShadows[index] = shadow;
+      }
+      shadow.position.set(contact.trackX, contact.surface + .055, contact.worldZ);
+      shadow.rotation.z = Math.atan(contact.grade);
+      shadow.material.uniforms.opacity.value = .32 * (1 - THREE.MathUtils.smoothstep(
+        wheel.position.y - groundContact, .03, .50));
+    }
+    for (const { wheel, shock, x: offset, z } of wheels) {
+      armTop.set(offset - 0.14, 0.13, z * 0.68).applyEuler(body.rotation).add(body.position);
+      armBottom.set(wheel.position.x + 0.12, wheel.position.y + 0.015, z * 0.83);
       armDirection.subVectors(armTop, armBottom);
       shock.position.copy(armTop).add(armBottom).multiplyScalar(0.5);
       shock.scale.y = armDirection.length();
