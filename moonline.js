@@ -4,6 +4,7 @@
   'use strict';
 
   const gameAssets = window.MOONLINE_ASSETS;
+  const trackGameEvent = window.trackMoonlineEvent || (() => {});
 
   /**
    * @typedef {'apollo'|'pragyan'} MissionKind
@@ -155,6 +156,7 @@
   }
   let bestDistance = storedBest;
   let runPeakDistance = 0;
+  let reportedRunScore = 0;
   let lastSave = -Infinity;
 
   /**
@@ -191,7 +193,27 @@
     storedBest = parseSavedDistance(event.newValue);
     bestDistance = Math.max(bestDistance, storedBest);
   });
-  window.addEventListener('pagehide', () => saveDistanceRecord(true));
+  /**
+   * Report the farthest point of the current run when it advances past its last report.
+   * @param {string} reason - Why this score was posted.
+   */
+  function reportScore(reason) {
+    const score = Math.floor(runPeakDistance);
+    if (score <= reportedRunScore) return;
+    reportedRunScore = score;
+    trackGameEvent('post_score', { score, battery_packs: state.count, reason });
+  }
+
+  function reportRunEnd(reason) {
+    if (!hasStarted || state.result) return;
+    reportScore(reason);
+    trackGameEvent('game_end', { score: Math.floor(runPeakDistance), battery_packs: state.count, reason });
+  }
+
+  window.addEventListener('pagehide', () => {
+    saveDistanceRecord(true);
+    reportScore('page_hidden');
+  });
 
   const tireSpinHapticPattern = [30, 24, 42, 28, 26];
   let hapticsLockedUntil = 0;
@@ -488,6 +510,7 @@
       && distance >= site.x - 14 && distance <= site.x + 18);
     if (mission) {
       heardMissionBriefings.add(mission.kind);
+      trackGameEvent('mission_briefing', { mission: mission.kind, distance_m: Math.floor(distance) });
       playRadioMessage(mission.kind + 'Briefing', mission.briefing, now);
       if (mission.kind === 'apollo') lowGravityAfter = radioCaptionUntil + 2300;
       return;
@@ -498,6 +521,7 @@
     const { ingress, egress } = lightCycle.eclipse;
     if (phase >= ingress && phase < egress && cycle > lastEclipseBriefing) {
       lastEclipseBriefing = cycle;
+      trackGameEvent('lunar_eclipse', { distance_m: Math.floor(distance) });
       playRadioMessage('lunarEclipse', scienceMessages.lunarEclipse, now);
       return;
     }
@@ -506,6 +530,7 @@
     const passage = cycle * lightCycle.polarNights.length + lightCycle.polarNights.indexOf(night);
     if (phase >= night.warning && phase < night.totalDark && passage > lastSouthPoleWarning) {
       lastSouthPoleWarning = passage;
+      trackGameEvent('south_pole_warning', { distance_m: Math.floor(distance) });
       playRadioMessage('southPoleWarning', southPoleWarning, now);
       return;
     }
@@ -2990,6 +3015,7 @@
     }
     if (!event.impacted) {
       event.impacted = true;
+      trackGameEvent('meteor_impact', { distance_m: Math.floor(state.distance) });
       hideMeteorVisuals();
       meteorCraters.set(event.region, event.crater);
       refreshMeteorTerrain(event.crater);
@@ -3063,10 +3089,12 @@
   /**
    * Switch between the introduction and compact driving layout.
    * @param {boolean} started - Whether a run has started.
+   * @param {string} [inputMethod] - The input that started the run.
    */
-  function setRunPresentation(started) {
+  function setRunPresentation(started, inputMethod) {
     if (started === hasStarted) return;
     hasStarted = started;
+    if (started) trackGameEvent('game_start', { input_method: inputMethod });
     if (started && driveButtons.has(document.activeElement)) game.focus({ preventScroll: true });
     game.classList.toggle('has-started', started);
     throttle.hidden = started;
@@ -3189,7 +3217,14 @@
       game.classList.add('touch-pedal-held');
     }
     if (!touch) game.setPointerCapture(event.pointerId);
-    setRunPresentation(true);
+    const inputMethod = event.pointerType || 'mouse';
+    if (event.isTrusted) {
+      trackGameEvent('game_click', {
+        control: control?.id || (direction < 0 ? 'reverse_zone' : 'drive_zone'),
+        input_method: inputMethod
+      });
+    }
+    setRunPresentation(true, inputMethod);
     syncThrottleIndicator();
   });
 
@@ -3233,6 +3268,17 @@
 
   game.addEventListener('click', restoreDrivingFocus);
 
+  game.addEventListener('click', (event) => {
+    if (!event.isTrusted || !(event.target instanceof Element)) return;
+    const control = event.target.closest('button, a');
+    if (!control || driveButtons.has(control)) return;
+    const label = control.dataset.analyticsControl || control.id;
+    if (label) {
+      const inputMethod = event.detail === 0 ? 'keyboard' : event.pointerType || (touchLayout.matches ? 'touch' : 'mouse');
+      trackGameEvent('game_click', { control: label, input_method: inputMethod });
+    }
+  }, { capture: true });
+
   window.addEventListener('keydown', (event) => {
     if (event.altKey || event.ctrlKey || event.metaKey) return;
     if (event.code === 'KeyR' && !event.repeat) resetRun();
@@ -3248,8 +3294,14 @@
     if (!driveKeys.has(event.code)) {
       unlockAudioFromGesture(event);
       driveKeys.set(event.code, direction);
+      if (event.isTrusted) {
+        trackGameEvent('game_click', {
+          control: pedalDirection ? control.id : (direction < 0 ? 'reverse_keys' : 'drive_keys'),
+          input_method: 'keyboard'
+        });
+      }
     }
-    setRunPresentation(true);
+    setRunPresentation(true, 'keyboard');
     syncThrottleIndicator();
   });
   window.addEventListener('keyup', (event) => {
@@ -3259,6 +3311,7 @@
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       saveDistanceRecord(true);
+      reportScore('page_hidden');
       releaseDriveInputs();
       applyMasterMute();
     } else {
@@ -3294,6 +3347,7 @@
 
   function finishRun() {
     saveDistanceRecord(true);
+    reportRunEnd('battery_depleted');
     state.result = 'empty';
     stopRadioMessage();
     state.speed = 0;
@@ -3311,6 +3365,7 @@
 
   function resetRun() {
     saveDistanceRecord(true);
+    reportRunEnd('restart');
     const moveFocus = state.result || document.activeElement === getGameElement('reset');
     releaseDriveInputs();
     setRunPresentation(false);
@@ -3324,6 +3379,7 @@
     apolloTracksCall = 'ready';
     Object.assign(state, { distance: 0, speed: 0, battery: 76, count: 0, result: null });
     runPeakDistance = 0;
+    reportedRunScore = 0;
     Object.assign(wheelMotion, { direction: 0, shiftTime: 0, slip: 0, angle: 0 });
     Object.assign(antennaMotion, { angle: 0, velocity: 0 });
     resetSuspension();
@@ -3465,6 +3521,7 @@
     if (state.distance >= getBatteryPackDistance(state.count)) {
       beginBatteryPickup(now);
       state.count++;
+      trackGameEvent('battery_pack_collected', { distance_m: Math.floor(state.distance), battery_packs: state.count });
       const gain = Math.min(63, 100 - state.battery);
       state.battery += gain;
       positionBatteryBeacons();
@@ -3784,6 +3841,8 @@
       }
       if (now - lastHUD > 85) {
         saveDistanceRecord();
+        // Save a score every kilometer in case a browser closes without a final event.
+        if (runPeakDistance >= (Math.floor(reportedRunScore / 1000) + 1) * 1000) reportScore('milestone');
         updateRadioMessages(now);
         updateHud(now);
         updateAudioMix();
