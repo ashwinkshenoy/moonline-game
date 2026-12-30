@@ -43,6 +43,10 @@
   const touchLayout = matchMedia('(pointer: coarse)');
   const viewButton = getGameElement('view');
   const fullscreenButton = getGameElement('fullscreen');
+  const settingsButton = getGameElement('settings');
+  const settingsDialog = getGameElement('game-settings');
+  const graphicsSelect = getGameElement('graphics-quality');
+  const motionBlurControl = getGameElement('motion-blur');
   let sideView = true;
 
   function toggleCameraView() {
@@ -646,7 +650,21 @@
     { resolution: 0.61, shadowInterval: .067, beamSamples: 3, reflectionSize: 112, reflectionInterval: .125 },
     { resolution: 0.51, shadowInterval: .084, beamSamples: 3, reflectionSize: 96, reflectionInterval: .158 }
   ];
-  let graphicsTier = touchLayout.matches ? 1 : 0;
+  const graphicsPreferenceKey = 'moonline-graphics-quality';
+  const motionBlurPreferenceKey = 'moonline-motion-blur';
+  const graphicsPresets = new Map([['auto', null], ['low', 4], ['medium', 2], ['high', 0]]);
+  let graphicsQuality = 'high';
+  let motionBlurEnabled = false;
+  try {
+    const saved = localStorage.getItem(graphicsPreferenceKey);
+    if (graphicsPresets.has(saved)) graphicsQuality = saved;
+    motionBlurEnabled = localStorage.getItem(motionBlurPreferenceKey) === 'true';
+  } catch {
+    // A blocked storage read leaves the default available.
+  }
+  graphicsSelect.value = graphicsQuality;
+  motionBlurControl.checked = motionBlurEnabled;
+  let graphicsTier = graphicsPresets.get(graphicsQuality) ?? (touchLayout.matches ? 1 : 0);
   let averageFrameTime = 16.7;
   let slowFrameTime = 0;
   let fastFrameTime = 0;
@@ -656,7 +674,7 @@
 
   /** Trade GPU work for steadier frame delivery without changing simulation timing. */
   function updateGraphicsBudget(now, elapsedMs) {
-    if (now < graphicsWarmupUntil || elapsedMs <= 0 || !Number.isFinite(elapsedMs)) return;
+    if (graphicsQuality !== 'auto' || now < graphicsWarmupUntil || elapsedMs <= 0 || !Number.isFinite(elapsedMs)) return;
     const frameTime = Math.min(elapsedMs, 60);
     averageFrameTime += (frameTime - averageFrameTime) * .095;
     slowFrameTime = averageFrameTime > 21.2 ? slowFrameTime + frameTime : 0;
@@ -682,19 +700,27 @@
     const width = Math.max(1, game.clientWidth);
     const height = Math.max(1, game.clientHeight);
     const quality = graphicsTiers[graphicsTier];
-    const nativeRatio = Math.min(devicePixelRatio || 1, 1.65, Math.sqrt(2800000 / (width * height)));
-    const pixelRatio = nativeRatio * quality.resolution;
+    const nativeRatio = devicePixelRatio || 1;
+    const highRatio = Math.min(nativeRatio, 2, renderer.capabilities.maxTextureSize / Math.max(width, height));
+    const budgetedRatio = Math.min(nativeRatio, 1.65, Math.sqrt(2800000 / (width * height)));
+    const pixelRatio = graphicsTier === 0 ? highRatio : budgetedRatio * quality.resolution;
     if (renderer.getPixelRatio() !== pixelRatio) renderer.setPixelRatio(pixelRatio);
     renderer.setSize(width, height, false);
 
     if (frameEffects) {
       const { target, uniforms } = frameEffects;
-      const samples = graphicsTier === 0 && !touchLayout.matches ? Math.min(2, renderer.capabilities.maxSamples) : 0;
+      const pixels = renderer.domElement.width * renderer.domElement.height;
+      const sampleLimit = touchLayout.matches || pixels > 3700000 ? 2 : 4;
+      const samples = graphicsTier === 0
+        ? frameEffects.sampleCounts.find((count) => count <= sampleLimit) || 0
+        : 0;
       if (target.samples !== samples) {
         target.dispose();
         target.samples = samples;
       }
       target.setSize(renderer.domElement.width, renderer.domElement.height);
+      uniforms.frameTexel.value.set(1 / target.width, 1 / target.height);
+      uniforms.roverAntialias.value = samples < 4;
       uniforms.beamSamples.value = quality.beamSamples;
       frameEffects.historyReady = false;
     }
@@ -729,11 +755,18 @@
   function createFrameEffects() {
     if (!renderer.capabilities.isWebGL2 || !renderer.extensions.has('EXT_color_buffer_float')) return null;
 
+    const gl = renderer.getContext();
+    const colorSamples = gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA16F, gl.SAMPLES) || [];
+    const depthSamples = gl.getInternalformatParameter(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, gl.SAMPLES) || [];
+    const sampleCounts = Array.from(colorSamples).filter((count) => depthSamples.includes(count))
+      .sort((a, b) => b - a);
     const target = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType });
     target.depthTexture = new THREE.DepthTexture(1, 1, THREE.UnsignedIntType);
     const uniforms = {
       frameColor: { value: target.texture },
       frameDepth: { value: target.depthTexture },
+      frameTexel: { value: new THREE.Vector2(1, 1) },
+      roverAntialias: { value: true },
       inverseCamera: { value: new THREE.Matrix4() },
       previousCamera: { value: new THREE.Matrix4() },
       sharpArea: { value: new THREE.Vector4() },
@@ -761,6 +794,8 @@
       fragmentShader: `
         uniform sampler2D frameColor;
         uniform sampler2D frameDepth;
+        uniform vec2 frameTexel;
+        uniform bool roverAntialias;
         uniform mat4 inverseCamera;
         uniform mat4 previousCamera;
         uniform vec4 sharpArea;
@@ -815,6 +850,33 @@
           return lamp.rgb * (source.w * light * stepSize * phase);
         }
 
+        float edgeLuma(vec3 color) {
+          return sqrt(clamp(dot(color, vec3(.2126, .7152, .0722)), 0.0, 1.0));
+        }
+
+        vec4 antialiasRover(vec2 uv, vec4 centerColor) {
+          vec2 pixel = frameTexel;
+          float nw = edgeLuma(texture2D(frameColor, uv + pixel * vec2(-1, 1)).rgb);
+          float ne = edgeLuma(texture2D(frameColor, uv + pixel * vec2(1, 1)).rgb);
+          float sw = edgeLuma(texture2D(frameColor, uv + pixel * vec2(-1, -1)).rgb);
+          float se = edgeLuma(texture2D(frameColor, uv + pixel * vec2(1, -1)).rgb);
+          float mid = edgeLuma(centerColor.rgb);
+          float low = min(mid, min(min(nw, ne), min(sw, se)));
+          float high = max(mid, max(max(nw, ne), max(sw, se)));
+          if (high - low < max(.035, high * .10)) return centerColor;
+
+          vec2 edge = vec2((sw + se) - (nw + ne), (nw + sw) - (ne + se));
+          float damping = max(.008, (nw + ne + sw + se) * .035);
+          edge = clamp(edge / (min(abs(edge.x), abs(edge.y)) + damping), -4.0, 4.0) * pixel;
+          vec4 nearEdge = .5 * (texture2D(frameColor, uv - edge * .167)
+            + texture2D(frameColor, uv + edge * .167));
+          vec4 alongEdge = .5 * nearEdge + .25 * (texture2D(frameColor, uv - edge * .5)
+            + texture2D(frameColor, uv + edge * .5));
+          float filtered = edgeLuma(alongEdge.rgb);
+          if (filtered < low || filtered > high) return nearEdge;
+          return alongEdge;
+        }
+
         vec3 gradeColor(vec3 color) {
           color = clamp(color, 0.0, 1.0);
           float luma = dot(color, vec3(.2126, .7152, .0722));
@@ -829,6 +891,9 @@
 
         void main() {
           vec4 base = texture2D(frameColor, screenUv);
+          if (roverAntialias && outsideArea(screenUv, sharpArea) < .40) {
+            base = antialiasRover(screenUv, base);
+          }
           float depth = texture2D(frameDepth, screenUv).r;
           bool skyPixel = depth >= 1.0;
           float amount = shutter * blurMask(screenUv) * smoothstep(.0015, .0070, 1.0 - depth);
@@ -878,7 +943,7 @@
     const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
     quad.frustumCulled = false;
     screen.add(quad);
-    return { target, uniforms, screen, camera: new THREE.Camera(), historyReady: false,
+    return { target, uniforms, screen, sampleCounts, camera: new THREE.Camera(), historyReady: false,
       currentCamera: new THREE.Matrix4(), projected: new THREE.Vector3(), focus: new THREE.Vector3() };
   }
 
@@ -928,15 +993,18 @@
     camera.updateMatrixWorld();
     currentCamera.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     const speedFade = THREE.MathUtils.smoothstep(Math.abs(state.speed), 3.2, 11.5);
-    const canBlur = !motionPreference.matches && !state.result && frameEffects.historyReady && dt > 0 && dt < .08;
+    const canBlur = motionBlurEnabled && !motionPreference.matches && !state.result
+      && frameEffects.historyReady && dt > 0 && dt < .08;
     uniforms.shutter.value = canBlur ? speedFade * Math.min(1.3, .017 / dt) : 0;
     if (uniforms.shutter.value > 0 || uniforms.scatteringActive.value) {
       uniforms.inverseCamera.value.copy(currentCamera).invert();
       uniforms.viewOrigin.value.copy(camera.position);
     }
-    if (uniforms.shutter.value > 0) {
+    if (uniforms.shutter.value > 0 || uniforms.roverAntialias.value) {
       focus.set(rover.position.x, ride.y + .65, rover.position.z);
       projectSharpArea(uniforms.sharpArea.value, focus, roverFocusExtent);
+    }
+    if (uniforms.shutter.value > 0) {
       const nextPack = beacons[0].stand.position;
       uniforms.pickupArea.value.set(2, 2, -1, -1);
       if (Math.abs(nextPack.x - rover.position.x) < 55) {
@@ -3849,7 +3917,10 @@
     }
   }
 
-  fullscreenButton.addEventListener('click', toggleGameFullscreen);
+  fullscreenButton.addEventListener('click', () => {
+    if (settingsDialog.open) settingsDialog.close();
+    toggleGameFullscreen();
+  });
   document.addEventListener('fullscreenchange', updateFullscreenButton);
   document.addEventListener('webkitfullscreenchange', updateFullscreenButton);
   updateFullscreenButton();
@@ -3881,14 +3952,14 @@
 
   // Cancel Safari's native tap feedback for driving touches before it paints.
   game.addEventListener('touchstart', (event) => {
-    if (!touchLayout.matches || !running || state.result || !(event.target instanceof Element)) return;
+    if (settingsDialog.open || !touchLayout.matches || !running || state.result || !(event.target instanceof Element)) return;
     const control = event.target.closest('button, a');
     if (!control || driveButtons.has(control)) event.preventDefault();
   }, { passive: false });
 
   // Pointer and keyboard controls.
   game.addEventListener('pointerdown', (event) => {
-    if (!running || state.result || drivePointers.has(event.pointerId) || event.button !== 0) return;
+    if (settingsDialog.open || !running || state.result || drivePointers.has(event.pointerId) || event.button !== 0) return;
     const control = event.target instanceof Element ? event.target.closest('button, a') : null;
     if (control && !driveButtons.has(control)) return;
     event.preventDefault();
@@ -3945,7 +4016,7 @@
    * @param {MouseEvent} event - The button click.
    */
   function restoreDrivingFocus(event) {
-    if (event.detail === 0 || state.result || !(event.target instanceof Element)) return;
+    if (settingsDialog.open || event.detail === 0 || state.result || !(event.target instanceof Element)) return;
     const button = event.target.closest('button');
     if (button && !driveButtons.has(button) && !button.disabled) {
       game.focus({ preventScroll: true });
@@ -3966,7 +4037,7 @@
   }, { capture: true });
 
   window.addEventListener('keydown', (event) => {
-    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (settingsDialog.open || event.altKey || event.ctrlKey || event.metaKey) return;
     if (event.code === 'KeyR' && !event.repeat) resetRun();
     if (event.code === 'KeyC' && !event.repeat) toggleCameraView();
     if (event.code === 'KeyM' && !event.repeat) toggleMasterMute();
@@ -4011,6 +4082,51 @@
   getGameElement('reset').addEventListener('click', resetRun);
   getGameElement('retry').addEventListener('click', resetRun);
 
+  settingsButton.addEventListener('click', () => {
+    releaseDriveInputs();
+    settingsDialog.showModal();
+    settingsButton.setAttribute('aria-expanded', 'true');
+  });
+  getGameElement('close-settings').addEventListener('click', () => settingsDialog.close());
+  settingsDialog.addEventListener('click', (event) => {
+    if (event.target !== settingsDialog) return;
+    settingsDialog.close();
+    game.focus({ preventScroll: true });
+  });
+  settingsDialog.addEventListener('close', () => {
+    settingsButton.setAttribute('aria-expanded', 'false');
+  });
+
+  graphicsSelect.addEventListener('change', () => {
+    const selection = graphicsSelect.value;
+    if (!graphicsPresets.has(selection) || selection === graphicsQuality) return;
+
+    graphicsQuality = selection;
+    graphicsTier = graphicsPresets.get(selection) ?? (touchLayout.matches ? 1 : 0);
+    averageFrameTime = 16.7;
+    slowFrameTime = fastFrameTime = 0;
+    lastGraphicsUpgrade = -Infinity;
+    graphicsRetryAfter = 0;
+    graphicsWarmupUntil = performance.now() + 1600;
+    applyGraphicsBudget();
+
+    try {
+      localStorage.setItem(graphicsPreferenceKey, selection);
+    } catch {
+      // The selected quality still applies to this visit.
+    }
+  });
+
+  motionBlurControl.addEventListener('change', () => {
+    motionBlurEnabled = motionBlurControl.checked;
+    if (frameEffects) frameEffects.historyReady = false;
+    try {
+      localStorage.setItem(motionBlurPreferenceKey, String(motionBlurEnabled));
+    } catch {
+      // The selected setting still applies to this visit.
+    }
+  });
+
   function resizeGameViewport() {
     const width = game.clientWidth;
     const screenHeight = game.clientHeight;
@@ -4038,6 +4154,7 @@
     saveDistanceRecord(true);
     reportRunEnd('battery_depleted');
     state.result = 'empty';
+    if (settingsDialog.open) settingsDialog.close();
     stopRadioMessage();
     state.speed = 0;
     ride.motor = 0;
@@ -4059,6 +4176,7 @@
     saveDistanceRecord(true);
     reportRunEnd('restart');
     const moveFocus = state.result || document.activeElement === getGameElement('reset');
+    if (settingsDialog.open) settingsDialog.close();
     releaseDriveInputs();
     setRunPresentation(false);
     stopRadioMessage();
