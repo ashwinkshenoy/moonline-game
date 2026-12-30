@@ -54,7 +54,8 @@
   }
   viewButton.addEventListener('click', toggleCameraView);
   const hud = game.querySelector('.hud');
-  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const motionPreference = matchMedia('(prefers-reduced-motion: reduce)');
+  const reducedMotion = motionPreference.matches;
   const chunkLength = 88;
   const meteorRegionLength = 174;
   const meteorAsset = window.MOONLINE_METEOR;
@@ -638,6 +639,321 @@
   const clearFog = new THREE.Fog(0x697587, 104, 480);
   scene.fog = clearFog.clone();
   const camera = new THREE.PerspectiveCamera(47, 1, 0.1, 1400);
+  const graphicsTiers = [
+    { resolution: 1.00, shadowInterval: 0, beamSamples: 7, reflectionSize: 256, reflectionInterval: .033 },
+    { resolution: 0.86, shadowInterval: .034, beamSamples: 5, reflectionSize: 192, reflectionInterval: .064 },
+    { resolution: 0.73, shadowInterval: .050, beamSamples: 4, reflectionSize: 144, reflectionInterval: .092 },
+    { resolution: 0.61, shadowInterval: .067, beamSamples: 3, reflectionSize: 112, reflectionInterval: .125 },
+    { resolution: 0.51, shadowInterval: .084, beamSamples: 3, reflectionSize: 96, reflectionInterval: .158 }
+  ];
+  let graphicsTier = touchLayout.matches ? 1 : 0;
+  let averageFrameTime = 16.7;
+  let slowFrameTime = 0;
+  let fastFrameTime = 0;
+  let graphicsWarmupUntil = performance.now() + 1600;
+  let lastGraphicsUpgrade = -Infinity;
+  let graphicsRetryAfter = 0;
+
+  /** Trade GPU work for steadier frame delivery without changing simulation timing. */
+  function updateGraphicsBudget(now, elapsedMs) {
+    if (now < graphicsWarmupUntil || elapsedMs <= 0 || !Number.isFinite(elapsedMs)) return;
+    const frameTime = Math.min(elapsedMs, 60);
+    averageFrameTime += (frameTime - averageFrameTime) * .095;
+    slowFrameTime = averageFrameTime > 21.2 ? slowFrameTime + frameTime : 0;
+    fastFrameTime = averageFrameTime < 17.7 ? fastFrameTime + frameTime : 0;
+    const lastTier = graphicsTiers.length - 1;
+    let nextTier = graphicsTier;
+    if (slowFrameTime >= 900 && graphicsTier < lastTier) nextTier++;
+    if (fastFrameTime >= 7000 && graphicsTier > 0 && now >= graphicsRetryAfter) nextTier--;
+    if (nextTier === graphicsTier) return;
+
+    if (nextTier < graphicsTier) lastGraphicsUpgrade = now;
+    // Back off after a quality increase that immediately overloads the GPU again.
+    if (nextTier > graphicsTier && now - lastGraphicsUpgrade < 5000) graphicsRetryAfter = now + 25000;
+    graphicsTier = nextTier;
+    averageFrameTime = 17.5;
+    slowFrameTime = fastFrameTime = 0;
+    graphicsWarmupUntil = now + (nextTier === lastTier ? 1400 : 950);
+    applyGraphicsBudget();
+  }
+
+  /** Resize only rendering buffers; DOM layout and input coordinates stay in CSS pixels. */
+  function applyGraphicsBudget() {
+    const width = Math.max(1, game.clientWidth);
+    const height = Math.max(1, game.clientHeight);
+    const quality = graphicsTiers[graphicsTier];
+    const nativeRatio = Math.min(devicePixelRatio || 1, 1.65, Math.sqrt(2800000 / (width * height)));
+    const pixelRatio = nativeRatio * quality.resolution;
+    if (renderer.getPixelRatio() !== pixelRatio) renderer.setPixelRatio(pixelRatio);
+    renderer.setSize(width, height, false);
+
+    if (frameEffects) {
+      const { target, uniforms } = frameEffects;
+      const samples = graphicsTier === 0 && !touchLayout.matches ? Math.min(2, renderer.capabilities.maxSamples) : 0;
+      if (target.samples !== samples) {
+        target.dispose();
+        target.samples = samples;
+      }
+      target.setSize(renderer.domElement.width, renderer.domElement.height);
+      uniforms.beamSamples.value = quality.beamSamples;
+      frameEffects.historyReady = false;
+    }
+    if (dockReflection) {
+      const size = touchLayout.matches ? Math.min(160, quality.reflectionSize) : quality.reflectionSize;
+      if (dockReflection.target.width !== size) {
+        dockReflection.target.setSize(size, size);
+        dockReflection.lastDraw = -Infinity;
+      }
+    }
+    tireDustMaterial.uniforms.pixelRatio.value = pixelRatio;
+    tireDustMaterial.uniforms.viewportHeight.value = renderer.domElement.height;
+    stormMaterial.uniforms.pixelRatio.value = pixelRatio;
+    meteorDebris.material.uniforms.pixelRatio.value = pixelRatio;
+  }
+
+  let lastSunShadow = -Infinity;
+
+  /** Update distant and dynamic shadows on a budget; contact shading updates every frame. */
+  function scheduleSunShadow(seconds) {
+    if (sun.intensity < .025) return;
+    const interval = graphicsTiers[graphicsTier].shadowInterval;
+    if (seconds >= lastSunShadow && seconds - lastSunShadow < interval) return;
+    sun.shadow.needsUpdate = true;
+    lastSunShadow = seconds;
+  }
+
+  /**
+   * Render the world in linear color before applying the grade and terrain motion blur.
+   * @returns {object|null} The post-processing pass, when an HDR target is supported.
+   */
+  function createFrameEffects() {
+    if (!renderer.capabilities.isWebGL2 || !renderer.extensions.has('EXT_color_buffer_float')) return null;
+
+    const target = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType });
+    target.depthTexture = new THREE.DepthTexture(1, 1, THREE.UnsignedIntType);
+    const uniforms = {
+      frameColor: { value: target.texture },
+      frameDepth: { value: target.depthTexture },
+      inverseCamera: { value: new THREE.Matrix4() },
+      previousCamera: { value: new THREE.Matrix4() },
+      sharpArea: { value: new THREE.Vector4() },
+      pickupArea: { value: new THREE.Vector4() },
+      shutter: { value: 0 },
+      polar: { value: 0 },
+      eclipse: { value: 0 },
+      scatteringActive: { value: false },
+      beamSamples: { value: 7 },
+      viewOrigin: { value: new THREE.Vector3() },
+      scatterSources: { value: Array.from({ length: 3 }, () => new THREE.Vector4()) },
+      scatterAims: { value: Array.from({ length: 3 }, () => new THREE.Vector4()) },
+      scatterLamps: { value: Array.from({ length: 3 }, () => new THREE.Vector4()) }
+    };
+    const material = new THREE.ShaderMaterial({
+      uniforms,
+      depthTest: false,
+      depthWrite: false,
+      vertexShader: `
+        varying vec2 screenUv;
+        void main() {
+          screenUv = uv;
+          gl_Position = vec4(position.xy, 0.0, 1.0);
+        }`,
+      fragmentShader: `
+        uniform sampler2D frameColor;
+        uniform sampler2D frameDepth;
+        uniform mat4 inverseCamera;
+        uniform mat4 previousCamera;
+        uniform vec4 sharpArea;
+        uniform vec4 pickupArea;
+        uniform float shutter;
+        uniform float polar;
+        uniform float eclipse;
+        uniform bool scatteringActive;
+        uniform int beamSamples;
+        uniform vec3 viewOrigin;
+        uniform vec4 scatterSources[3];
+        uniform vec4 scatterAims[3];
+        uniform vec4 scatterLamps[3];
+        varying vec2 screenUv;
+
+        float outsideArea(vec2 uv, vec4 area) {
+          vec2 edge = max(area.xy - uv, uv - area.zw);
+          return smoothstep(.008, .062, max(edge.x, edge.y));
+        }
+
+        float blurMask(vec2 uv) {
+          return min(outsideArea(uv, sharpArea), outsideArea(uv, pickupArea));
+        }
+
+        vec3 scatterBeam(vec3 eye, vec3 ray, float hitDistance, vec4 source, vec4 aim, vec4 lamp) {
+          if (source.w <= 0.0) return vec3(0.0);
+          vec3 center = source.xyz + aim.xyz * lamp.w * .54;
+          vec3 toEye = eye - center;
+          float b = dot(toEye, ray);
+          float sphere = lamp.w * .65;
+          float discriminant = b * b - dot(toEye, toEye) + sphere * sphere;
+          if (discriminant <= 0.0) return vec3(0.0);
+          float root = sqrt(discriminant);
+          float from = max(0.0, -b - root);
+          float to = min(hitDistance, -b + root);
+          if (to <= from) return vec3(0.0);
+          float stepSize = (to - from) / float(beamSamples);
+          float light = 0.0;
+          float phase = .62 + .38 * pow(max(dot(ray, aim.xyz), 0.0), 2.0);
+          for (int i = 0; i < 7; i++) {
+            if (i >= beamSamples) break;
+            vec3 point = eye + ray * (from + (float(i) + .5) * stepSize);
+            vec3 offset = point - source.xyz;
+            float along = dot(offset, aim.xyz);
+            float radius = length(offset);
+            float cone = smoothstep(aim.w, mix(aim.w, 1.0, .61), along / max(radius, .01));
+            float fade = smoothstep(.24, 1.5, along) * (1.0 - smoothstep(lamp.w * .32, lamp.w, along));
+            float dust = .79 + .21 * sin(point.x * 2.5 + point.z * 1.8 + point.y * 3.3)
+              * sin(point.z * .94 - point.y * 4.0);
+            light += cone * fade * dust;
+          }
+          return lamp.rgb * (source.w * light * stepSize * phase);
+        }
+
+        vec3 gradeColor(vec3 color) {
+          color = clamp(color, 0.0, 1.0);
+          float luma = dot(color, vec3(.2126, .7152, .0722));
+          float highlights = smoothstep(.15, .76, luma);
+          vec3 cool = mix(vec3(.965, 1.0, 1.055), vec3(.985, 1.01, 1.06), polar);
+          vec3 warm = mix(vec3(1.035, 1.010, .966), vec3(1.012, 1.016, 1.028), polar);
+          vec3 tint = mix(mix(cool, warm, highlights), vec3(1.036, 1.014, .988), eclipse);
+          float saturation = mix(mix(.95, .88, polar), .97, eclipse);
+          vec3 graded = mix(vec3(luma), color, saturation) * tint;
+          return max(graded + .16 * (graded - .48) * graded * (1.0 - graded), 0.0);
+        }
+
+        void main() {
+          vec4 base = texture2D(frameColor, screenUv);
+          float depth = texture2D(frameDepth, screenUv).r;
+          bool skyPixel = depth >= 1.0;
+          float amount = shutter * blurMask(screenUv) * smoothstep(.0015, .0070, 1.0 - depth);
+          vec4 world;
+          if (scatteringActive || (!skyPixel && amount > .001)) {
+            world = inverseCamera * vec4(screenUv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
+          }
+          if (!skyPixel && amount > .001) {
+            vec4 previous = previousCamera * world;
+            if (previous.w > .00001) {
+              vec2 velocity = (screenUv - (previous.xy / previous.w * .5 + .5)) * amount;
+              velocity = clamp(velocity, vec2(-.012), vec2(.012));
+              vec4 filtered = base;
+              float weight = 1.0;
+              for (int tap = -2; tap <= 2; tap++) {
+                if (tap == 0) continue;
+                vec2 uv = clamp(screenUv + velocity * float(tap) * .5, 0.0, 1.0);
+                float sampleDepth = texture2D(frameDepth, uv).r;
+                float threshold = (1.0 - depth) * .105 + .000018;
+                float visible = (1.0 - smoothstep(threshold * .55, threshold, abs(depth - sampleDepth)))
+                  * blurMask(uv);
+                filtered += texture2D(frameColor, uv) * visible;
+                weight += visible;
+              }
+              base = filtered / weight;
+            }
+          }
+
+          if (scatteringActive) {
+            vec3 offset = world.xyz / world.w - viewOrigin;
+            float hitDistance = length(offset);
+            vec3 ray = offset / max(hitDistance, .01);
+            for (int beam = 0; beam < 3; beam++) {
+              base.rgb += scatterBeam(viewOrigin, ray, hitDistance, scatterSources[beam], scatterAims[beam], scatterLamps[beam]);
+            }
+          }
+          gl_FragColor = base;
+          // The panorama is authored for display and sits at the far depth plane.
+          if (!skyPixel) {
+            #include <tonemapping_fragment>
+          }
+          gl_FragColor.rgb = gradeColor(gl_FragColor.rgb);
+          #include <colorspace_fragment>
+        }`
+    });
+    const screen = new THREE.Scene();
+    const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
+    quad.frustumCulled = false;
+    screen.add(quad);
+    return { target, uniforms, screen, camera: new THREE.Camera(), historyReady: false,
+      currentCamera: new THREE.Matrix4(), projected: new THREE.Vector3(), focus: new THREE.Vector3() };
+  }
+
+  const frameEffects = createFrameEffects();
+
+  const roverFocusExtent = new THREE.Vector3(3.4, 2.25, 2.05);
+  const pickupFocusExtent = new THREE.Vector3(1.3, 1.35, 1.3);
+
+  /**
+   * Project the object's bounds to a region that stays sharp during motion blur.
+   * @param {THREE.Vector4} bounds - Screen rectangle to update.
+   * @param {THREE.Vector3} center - The center of the object's bounds in world space.
+   * @param {THREE.Vector3} extent - Half-width, half-height and half-depth in meters.
+   */
+  function projectSharpArea(bounds, center, extent) {
+    bounds.set(1, 1, 0, 0);
+    const point = frameEffects.projected;
+    if (point.copy(center).applyMatrix4(camera.matrixWorldInverse).z >= 0) return;
+
+    for (const x of [-extent.x, extent.x]) {
+      for (const y of [-extent.y, extent.y]) {
+        for (const z of [-extent.z, extent.z]) {
+          point.set(center.x + x, center.y + y, center.z + z).project(camera);
+          const u = point.x * .5 + .5;
+          const v = point.y * .5 + .5;
+          bounds.set(Math.min(bounds.x, u), Math.min(bounds.y, v), Math.max(bounds.z, u), Math.max(bounds.w, v));
+        }
+      }
+    }
+  }
+
+  /**
+   * Finish the scene without affecting the DOM interface or accumulating old frames.
+   * @param {number} dt - Elapsed render time in seconds.
+   * @param {number} darkness - Polar shadow strength.
+   * @param {number} eclipse - Earth shadow strength.
+   */
+  function drawWithFrameEffects(dt, darkness, eclipse) {
+    renderer.toneMappingExposure = THREE.MathUtils.lerp(
+      THREE.MathUtils.lerp(1.20, 1.29, eclipse), 1.30, darkness);
+    if (!frameEffects) {
+      renderer.render(scene, camera);
+      return;
+    }
+
+    const { target, uniforms, currentCamera, focus } = frameEffects;
+    camera.updateMatrixWorld();
+    currentCamera.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    const speedFade = THREE.MathUtils.smoothstep(Math.abs(state.speed), 3.2, 11.5);
+    const canBlur = !motionPreference.matches && !state.result && frameEffects.historyReady && dt > 0 && dt < .08;
+    uniforms.shutter.value = canBlur ? speedFade * Math.min(1.3, .017 / dt) : 0;
+    if (uniforms.shutter.value > 0 || uniforms.scatteringActive.value) {
+      uniforms.inverseCamera.value.copy(currentCamera).invert();
+      uniforms.viewOrigin.value.copy(camera.position);
+    }
+    if (uniforms.shutter.value > 0) {
+      focus.set(rover.position.x, ride.y + .65, rover.position.z);
+      projectSharpArea(uniforms.sharpArea.value, focus, roverFocusExtent);
+      const nextPack = beacons[0].stand.position;
+      uniforms.pickupArea.value.set(2, 2, -1, -1);
+      if (Math.abs(nextPack.x - rover.position.x) < 55) {
+        focus.copy(nextPack).y += 1.1;
+        projectSharpArea(uniforms.pickupArea.value, focus, pickupFocusExtent);
+      }
+    }
+    uniforms.polar.value = darkness;
+    uniforms.eclipse.value = eclipse;
+    renderer.setRenderTarget(target);
+    renderer.render(scene, camera);
+    renderer.setRenderTarget(null);
+    renderer.render(frameEffects.screen, frameEffects.camera);
+    uniforms.previousCamera.value.copy(currentCamera);
+    frameEffects.historyReady = true;
+  }
+
   const daySunColor = new THREE.Color(0xfff3e1);
   const dayFillColor = new THREE.Color(0xdbe7ff);
   const daySkyColor = new THREE.Color(0xcbdcff);
@@ -651,6 +967,7 @@
   const fill = new THREE.DirectionalLight(dayFillColor, 0.66);
   sun.castShadow = true;
   sun.shadow.mapSize.set(1024, 1024);
+  sun.shadow.autoUpdate = false;
   Object.assign(sun.shadow.camera, {
     left: -13, right: 13, bottom: -13, top: 13, near: 0.5, far: 76
   });
@@ -1013,6 +1330,88 @@
   const earthLatitude = THREE.MathUtils.degToRad(-0.42);
   const earthBearing = new THREE.Vector3(Math.cos(earthLongitude) * Math.cos(earthLatitude),
     Math.sin(earthLatitude), Math.sin(earthLongitude) * Math.cos(earthLatitude));
+  const skyReflectionMaterials = new Set();
+  const reflectionTint = { value: new THREE.Color(0xffffff) };
+  const clearReflectionTint = new THREE.Color(0xffffff);
+  const polarReflectionTint = new THREE.Color(0x83a6e9);
+  const eclipseReflectionTint = new THREE.Color(0xff9a60);
+  let skyProbe = null;
+
+  /** Bake indirect light from the panorama and the same sources used by the scene. */
+  function buildSkyProbe(panorama) {
+    if (!frameEffects) return;
+    const input = new THREE.WebGLRenderTarget(512, 256, { type: THREE.HalfFloatType, depthBuffer: false });
+    input.texture.mapping = THREE.EquirectangularReflectionMapping;
+    const sampleMaterial = new THREE.ShaderMaterial({
+      uniforms: { panorama: { value: panorama }, earth: { value: earthBearing } },
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+      vertexShader: `
+        varying vec2 probeUv;
+        void main() {
+          probeUv = uv;
+          gl_Position = vec4(position.xy, 0.0, 1.0);
+        }`,
+      fragmentShader: `
+        uniform sampler2D panorama;
+        uniform vec3 earth;
+        varying vec2 probeUv;
+        void main() {
+          vec2 angles = (probeUv - .5) * vec2(6.2831853, 3.1415927);
+          vec3 direction = vec3(cos(angles.x) * cos(angles.y), sin(angles.y), sin(angles.x) * cos(angles.y));
+          vec2 skyUv = vec2(probeUv.x, probeUv.y * 2.0 - .5);
+          float coverage = smoothstep(0.0, .035, skyUv.y) * (1.0 - smoothstep(.965, 1.0, skyUv.y));
+          vec3 sky = texture2D(panorama, skyUv).rgb * coverage;
+          float earthDisc = smoothstep(.994, .997, dot(direction, earth));
+          float sunGlint = exp(120.0 * (dot(direction, normalize(vec3(19.0, 10.5, -13.0))) - 1.0));
+          float ground = 1.0 - smoothstep(-.52, -.035, direction.y);
+          vec3 radiance = sky * (0.85 + 2.8 * earthDisc)
+            + sunGlint * vec3(5.7, 4.9, 3.9) + ground * vec3(.074, .069, .064);
+          gl_FragColor = vec4(radiance, 1.0);
+        }`
+    });
+    const probeScene = new THREE.Scene();
+    const sampleQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), sampleMaterial);
+    sampleQuad.frustumCulled = false;
+    probeScene.add(sampleQuad);
+    const generator = new THREE.PMREMGenerator(renderer);
+    const restoreTarget = renderer.getRenderTarget();
+    try {
+      renderer.setRenderTarget(input);
+      renderer.render(probeScene, new THREE.Camera());
+      renderer.setRenderTarget(restoreTarget);
+      skyProbe?.dispose();
+      skyProbe = generator.fromEquirectangular(input.texture);
+      for (const material of skyReflectionMaterials) {
+        material.envMap = skyProbe.texture;
+        material.needsUpdate = true;
+      }
+    } finally {
+      renderer.setRenderTarget(restoreTarget);
+      generator.dispose();
+      input.dispose();
+      sampleQuad.geometry.dispose();
+      sampleMaterial.dispose();
+    }
+  }
+
+  /** Give glass and exposed metal roughness-filtered reflections with the current light tint. */
+  function addSkyReflections(material, intensity) {
+    if (!frameEffects || !material?.isMeshStandardMaterial || skyReflectionMaterials.has(material)) return;
+    skyReflectionMaterials.add(material);
+    material.envMap = skyProbe?.texture ?? null;
+    material.envMapIntensity = intensity;
+    material.onBeforeCompile = (shader) => {
+      shader.uniforms.moonReflectionTint = reflectionTint;
+      shader.fragmentShader = 'uniform vec3 moonReflectionTint;\n' + shader.fragmentShader.replace(
+        '#include <envmap_physical_pars_fragment>',
+        THREE.ShaderChunk.envmap_physical_pars_fragment.replaceAll(
+          'envMapColor.rgb * envMapIntensity', 'envMapColor.rgb * moonReflectionTint * envMapIntensity'));
+    };
+    material.needsUpdate = true;
+  }
+
   const skyMaterial = new THREE.ShaderMaterial({
     uniforms: {
       panorama: { value: null },
@@ -1101,6 +1500,7 @@
       panorama.wrapS = THREE.RepeatWrapping;
       skyMaterial.uniforms.panorama.value = panorama;
       skyDome.visible = true;
+      buildSkyProbe(panorama);
     });
   }
   const soilTexture = textureLoader.load(surfaceAssets?.albedo || gameAssets.regolith);
@@ -1129,25 +1529,56 @@
     ` + shader.vertexShader.replace('#include <uv_vertex>', `#include <uv_vertex>
       regolithTrailOffset = trailOffset;
     `);
-    const soilMap = THREE.ShaderChunk.map_fragment.replace('diffuseColor *= sampledDiffuseColor;', `
-      vec3 gravel = texture2D(map, regolithRotation * vMapUv * 3.2 + vec2(.73, .31)).rgb;
-      vec3 deposits = texture2D(map, regolithRotation * vMapUv * .27 + vec2(.19, .53)).rgb;
-      float depositMix = smoothstep(.27, .67, deposits.r);
-      vec3 soil = mix(sampledDiffuseColor.rgb, gravel, .14 + .28 * depositMix) * (.58 + .83 * deposits);
-      diffuseColor *= vec4(soil, sampledDiffuseColor.a);
-    `);
-    const soilNormals = THREE.ShaderChunk.normal_fragment_maps.replace('mapN.xy *= normalScale;', `
-      vec2 grit = texture2D(normalMap, regolithRotation * vNormalMapUv * 3.2 + vec2(.73, .31)).xy * 2.0 - 1.0;
-      mapN.xy = (mapN.xy + .46 * (grit * regolithRotation)) * normalScale;
-    `);
+    const soilMap = THREE.ShaderChunk.map_fragment
+      .replace('vec4 sampledDiffuseColor = texture2D( map, vMapUv );', `
+        vec2 soilUv = regolithWarp(vMapUv);
+        vec4 sampledDiffuseColor = texture2D(map, soilUv);
+      `)
+      .replace('diffuseColor *= sampledDiffuseColor;', `
+        vec3 gravel = texture2D(map, regolithRotation * soilUv * 3.2 + vec2(.73, .31)).rgb;
+        vec3 deposits = texture2D(map, regolithRotation * soilUv * .27 + vec2(.19, .53)).rgb;
+        float beds = regolithNoise(vMapUv * .24 + vec2(12.3, 8.9));
+        float gravelPatch = regolithNoise(vMapUv * .86 + vec2(7.1, 23.4));
+        float depositMix = smoothstep(.18, .72, .55 * gravelPatch + .45 * deposits.r);
+        float grains = regolithNoise(soilUv * 9.7);
+        float grainFade = 1.0 - smoothstep(.035, .10, length(fwidth(soilUv)));
+        float soilValue = (.80 + .30 * beds + .12 * gravelPatch) * (1.0 + .10 * (grains - .5) * grainFade);
+        vec3 soil = mix(sampledDiffuseColor.rgb, gravel, .13 + .29 * depositMix) * (.58 + .83 * deposits);
+        diffuseColor *= vec4(soil * soilValue, sampledDiffuseColor.a);
+      `);
+    const soilNormals = THREE.ShaderChunk.normal_fragment_maps
+      .replace('vec3 mapN = texture2D( normalMap, vNormalMapUv )', 'vec3 mapN = texture2D(normalMap, soilUv)')
+      .replace('mapN.xy *= normalScale;', `
+        vec2 grit = texture2D(normalMap, regolithRotation * soilUv * 3.2 + vec2(.73, .31)).xy * 2.0 - 1.0;
+        mapN.xy = (mapN.xy + (.27 + .30 * depositMix) * (grit * regolithRotation)) * normalScale;
+      `);
     shader.fragmentShader = `varying float regolithTrailOffset;
       const mat2 regolithRotation = mat2(.80, .60, -.60, .80);
+
+      float regolithHash(vec2 cell) {
+        vec3 p = fract(cell.xyx * .1031);
+        p += dot(p, p.yzx + 33.33);
+        return fract((p.x + p.y) * p.z);
+      }
+
+      float regolithNoise(vec2 p) {
+        vec2 cell = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        return mix(mix(regolithHash(cell), regolithHash(cell + vec2(1, 0)), f.x),
+          mix(regolithHash(cell + vec2(0, 1)), regolithHash(cell + 1.0), f.x), f.y);
+      }
+
+      vec2 regolithWarp(vec2 uv) {
+        vec2 p = uv * .42;
+        return uv + .40 * (vec2(regolithNoise(p), regolithNoise(p + vec2(8.2, 17.1))) - .5);
+      }
     ` + shader.fragmentShader
       .replace('#include <normal_fragment_maps>', soilNormals)
       .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
         // Packed wheel tracks polish the dust slightly, while loose grit stays matte.
         float compacted = 1.0 - smoothstep(.10, .29, abs(abs(regolithTrailOffset) - 1.16));
-        float mineral = texture2D(map, regolithRotation * vMapUv * .27 + vec2(.19,.53)).r;
+        float mineral = deposits.r;
         roughnessFactor = clamp(roughnessFactor - .10 * compacted - .14 * mineral, .72, 1.0);
       `)
       .replace('#include <map_fragment>', soilMap + `
@@ -1408,6 +1839,8 @@
   const metal = createSurfaceMaterial(0x798599, { metalness: 0.36 });
   const violet = createSurfaceMaterial(0x525bba);
   const glass = createSurfaceMaterial(0x2b416b, { roughness: 0.2, metalness: 0.3 });
+  addSkyReflections(glass, 0.72);
+  addSkyReflections(metal, 0.31);
   const lime = createSurfaceMaterial(0xd9ff74, { emissive: 0xa9ee3d, emissiveIntensity: 0.44 });
   const amber = createSurfaceMaterial(0xffb76e, { emissive: 0xfd872e, emissiveIntensity: 0.35 });
 
@@ -1610,6 +2043,14 @@
         console.warn('The Blender rover is missing a required rig part.');
         return;
       }
+      parts.traverse((part) => {
+        if (!part.isMesh) return;
+        const materials = Array.isArray(part.material) ? part.material : [part.material];
+        for (const material of materials) {
+          if (material.roughness <= 0.31) addSkyReflections(material, 0.76);
+          else if (material.metalness >= 0.20) addSkyReflections(material, 0.36);
+        }
+      });
       backupBody.removeFromParent();
       roofCargo.length = 0;
       mountBlenderPart(modelBody, body);
@@ -2156,7 +2597,156 @@
     }
   }
 
-  const explorerMint = createSurfaceMaterial(0x86cbb2, { roughness: 0.66 });
+  /**
+   * Approximate subsurface transmission from the actual incident lights.
+   * @param {THREE.MeshStandardMaterial} material - The material receiving transmitted light.
+   * @param {number} thickness - Relative optical thickness at normal incidence.
+   * @param {number} amount - Strength of the soft backlight.
+   * @returns {THREE.MeshStandardMaterial} The material with its transmission lobe.
+   */
+  function addSubsurfaceScattering(material, thickness, amount) {
+    material.onBeforeCompile = (shader) => {
+      shader.uniforms.scatterThickness = { value: thickness };
+      shader.uniforms.scatterAmount = { value: amount };
+      const lighting = THREE.ShaderChunk.lights_fragment_begin.replaceAll(
+        'RE_Direct( directLight,', `
+          if (directLight.visible) {
+            float backlight = max(dot(-geometryNormal, directLight.direction), 0.0);
+            float facing = clamp(dot(geometryNormal, geometryViewDir), 0.0, 1.0);
+            float path = scatterThickness * mix(.24, 1.0, facing);
+            vec3 absorption = exp(-path * vec3(.53, 1.22, 1.75));
+            reflectedLight.directDiffuse += directLight.color * material.diffuseColor
+              * absorption * scatterAmount * (backlight * backlight) * RECIPROCAL_PI;
+          }
+          RE_Direct( directLight,
+        `);
+      shader.fragmentShader = 'uniform float scatterThickness;\nuniform float scatterAmount;\n'
+        + shader.fragmentShader.replace('#include <lights_fragment_begin>', lighting);
+    };
+    return material;
+  }
+
+  /** Build one planar reflection for the polished edge of the nearest charger. */
+  function createDockReflection() {
+    if (!frameEffects) return null;
+    const size = touchLayout.matches ? 160 : 256;
+    const target = new THREE.WebGLRenderTarget(size, size, { type: THREE.HalfFloatType });
+    const projection = new THREE.Matrix4();
+    const surface = new THREE.Mesh(new THREE.PlaneGeometry(1.10, .065), new THREE.ShaderMaterial({
+      uniforms: {
+        reflectionMap: { value: target.texture },
+        reflectionProjection: { value: projection }
+      },
+      vertexShader: `
+        uniform mat4 reflectionProjection;
+        varying vec4 reflectedPosition;
+        varying vec3 worldPosition;
+        void main() {
+          vec4 world = modelMatrix * vec4(position, 1.0);
+          worldPosition = world.xyz;
+          reflectedPosition = reflectionProjection * world;
+          gl_Position = projectionMatrix * viewMatrix * world;
+        }`,
+      fragmentShader: `
+        uniform sampler2D reflectionMap;
+        varying vec4 reflectedPosition;
+        varying vec3 worldPosition;
+        void main() {
+          vec2 uv = .5 + .5 * reflectedPosition.xy / reflectedPosition.w;
+          vec3 reflected = texture2D(reflectionMap, clamp(uv, .002, .998)).rgb;
+          vec3 viewRay = normalize(cameraPosition - worldPosition);
+          float fresnel = .16 + .50 * pow(1.0 - abs(viewRay.y), 3.0);
+          gl_FragColor = vec4(vec3(.12, .112, .106) + min(reflected, vec3(2.0)) * fresnel, 1.0);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }`
+    }));
+    surface.rotation.x = -Math.PI / 2;
+    surface.visible = false;
+    return {
+      target, projection, surface, view: new THREE.PerspectiveCamera(), point: new THREE.Vector3(),
+      normal: new THREE.Vector3(), look: new THREE.Vector3(), clip: new THREE.Vector4(), q: new THREE.Vector4(),
+      plane: new THREE.Plane(), lastDraw: -Infinity
+    };
+  }
+
+  const dockReflection = createDockReflection();
+
+  /**
+   * Mirror the current camera about the dock and clip geometry below its surface.
+   * @param {number} seconds - Render clock used to limit small reflection refreshes.
+   */
+  function updateDockReflection(seconds) {
+    if (!dockReflection) return;
+
+    const { surface, target, projection, view, point, normal, look, plane, clip, q } = dockReflection;
+    const stand = beacons[0].stand;
+    surface.visible = false;
+    if (Math.abs(state.distance - stand.position.x) > 24) return;
+    if (surface.parent !== stand) {
+      stand.add(surface);
+      dockReflection.lastDraw = -Infinity;
+    }
+
+    const side = stand.worldToLocal(look.copy(camera.position)).z < 0 ? -1 : 1;
+    const deckY = game.dataset.batteryModel === 'blender' ? .755 : .384;
+    const edge = side * .463;
+    if (surface.position.y !== deckY || surface.position.z !== edge) {
+      surface.position.set(0, deckY, edge);
+      dockReflection.lastDraw = -Infinity;
+    }
+    surface.updateWorldMatrix(true, false);
+    surface.getWorldPosition(point);
+    normal.set(0, 0, 1).transformDirection(surface.matrixWorld);
+    const height = look.subVectors(camera.position, point).dot(normal);
+    if (height <= .08) return;
+
+    camera.updateMatrixWorld();
+    look.copy(point).project(camera);
+    if (look.z >= 1 || Math.abs(look.x) > 1.12 || Math.abs(look.y) > 1.12) return;
+    surface.visible = true;
+    const reflectionInterval = Math.max(touchLayout.matches ? .064 : 0, graphicsTiers[graphicsTier].reflectionInterval);
+    if (seconds >= dockReflection.lastDraw && seconds - dockReflection.lastDraw < reflectionInterval) return;
+
+    view.position.copy(camera.position).addScaledVector(normal, -2 * height);
+    view.up.set(0, 1, 0).applyQuaternion(camera.quaternion).reflect(normal);
+    camera.getWorldDirection(look).reflect(normal);
+    view.lookAt(look.add(view.position));
+    view.updateMatrixWorld();
+    view.projectionMatrix.copy(camera.projectionMatrix);
+    const matrix = view.projectionMatrix.elements;
+    plane.setFromNormalAndCoplanarPoint(normal, point).applyMatrix4(view.matrixWorldInverse);
+    clip.set(plane.normal.x, plane.normal.y, plane.normal.z, plane.constant);
+    q.set((Math.sign(clip.x) + matrix[8]) / matrix[0], (Math.sign(clip.y) + matrix[9]) / matrix[5],
+      -1, (1 + matrix[10]) / matrix[14]);
+    const denominator = clip.dot(q);
+    if (Math.abs(denominator) < .00001) {
+      surface.visible = false;
+      return;
+    }
+    clip.multiplyScalar(2 / denominator);
+    matrix[2] = clip.x;
+    matrix[6] = clip.y;
+    matrix[10] = clip.z + .998;
+    matrix[14] = clip.w;
+    projection.multiplyMatrices(view.projectionMatrix, view.matrixWorldInverse);
+    dockReflection.lastDraw = seconds;
+
+    const previousTarget = renderer.getRenderTarget();
+    const refreshShadows = renderer.shadowMap.autoUpdate;
+    surface.visible = false;
+    renderer.shadowMap.autoUpdate = false;
+    try {
+      renderer.setRenderTarget(target);
+      renderer.render(scene, view);
+    } finally {
+      renderer.setRenderTarget(previousTarget);
+      renderer.shadowMap.autoUpdate = refreshShadows;
+      surface.visible = true;
+    }
+  }
+
+  const explorerMint = addSubsurfaceScattering(createSurfaceMaterial(0x86cbb2, { roughness: 0.66 }), 1.20, 0.42);
   const explorerMintDark = createSurfaceMaterial(0x479985, { roughness: 0.68 });
   const explorerCream = createSurfaceMaterial(0xf0dac0, { roughness: 0.83 });
   const explorerOrange = createSurfaceMaterial(0xffa04a, { roughness: 0.64 });
@@ -2378,10 +2968,11 @@
       fabricVerts.setY(i, fabricVerts.getY(i) - 0.12 * (1 - v) * u);
     }
     fabricGeo.computeVertexNormals();
-    addMesh(fabricGeo, createSurfaceMaterial(0xffffff, {
+    const fabric = createSurfaceMaterial(0xffffff, {
       map: flags[kind], side: THREE.DoubleSide, roughness: 0.93,
       emissive: kind === 'pragyan' ? 0x675935 : 0x292220, emissiveMap: flags[kind], emissiveIntensity: 0.30
-    }), group, flagWidth * 0.5, 2.33, 0);
+    });
+    addMesh(fabricGeo, addSubsurfaceScattering(fabric, 0.32, 0.61), group, flagWidth * 0.5, 2.33, 0);
     return group;
   }
 
@@ -2674,6 +3265,8 @@
     updateSaucerSearchlights(distance, darkness);
     sun.color.copy(daySunColor).lerp(copperSunColor, eclipse);
     fill.color.copy(dayFillColor).lerp(copperFillColor, eclipse);
+    reflectionTint.value.copy(clearReflectionTint).lerp(eclipseReflectionTint, eclipse)
+      .lerp(polarReflectionTint, darkness).multiplyScalar(1 - .67 * darkness - .20 * eclipse * (1 - darkness));
     sky.color.copy(daySkyColor).lerp(copperSkyColor, eclipse);
     sky.groundColor.copy(dayGroundColor).lerp(copperGroundColor, eclipse);
     sun.intensity = THREE.MathUtils.lerp(3.32, 1.08, eclipse) * (1 - darkness);
@@ -2694,6 +3287,39 @@
     for (const { light, offset } of roverSideLights) {
       light.intensity = 18.5 * darkness;
       body.localToWorld(light.position.copy(offset));
+    }
+  }
+
+  const scatteringLights = [headbeam, ...saucerSearchlights];
+  const scatterDirection = new THREE.Vector3();
+
+  /** Fill the light shafts only where dust is being kicked up or drifting. */
+  function updateVolumetricLighting(distance) {
+    if (!frameEffects) return;
+    const { scatterSources, scatterAims, scatterLamps, scatteringActive } = frameEffects.uniforms;
+    const storm = getDustStormAt(distance);
+    const rollingDust = ride.traction * THREE.MathUtils.smoothstep(Math.abs(state.speed), 1.3, 12);
+    const age = meteorEvent?.impacted ? meteorEvent.elapsed - meteorFlightTime : Infinity;
+    const impactDust = age < meteorDebrisTime
+      ? getMeteorImpactProximity(distance, meteorEvent.target.x) * (1 - age / meteorDebrisTime)
+      : 0;
+
+    scatteringActive.value = false;
+    for (const [index, light] of scatteringLights.entries()) {
+      const isHeadlight = index === 0;
+      const dust = isHeadlight
+        ? .010 * rollingDust + .035 * storm + .025 * impactDust
+        : .0055 + .024 * storm + .012 * impactDust;
+      const density = dust * light.intensity / (isHeadlight ? 162 : 154);
+      const source = scatterSources.value[index];
+      source.w = 0;
+      if (density < .0008) continue;
+      const { position, color } = light;
+      scatterDirection.subVectors(light.target.position, position).normalize();
+      source.set(position.x, position.y, position.z, density);
+      scatterAims.value[index].set(scatterDirection.x, scatterDirection.y, scatterDirection.z, Math.cos(light.angle));
+      scatterLamps.value[index].set(color.r, color.g, color.b, index === 0 ? 18 : 26);
+      scatteringActive.value = true;
     }
   }
 
@@ -3370,6 +3996,10 @@
   window.addEventListener('blur', releaseDriveInputs);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
+      if (frameEffects) frameEffects.historyReady = false;
+      averageFrameTime = 16.7;
+      slowFrameTime = fastFrameTime = 0;
+      graphicsWarmupUntil = performance.now() + 1600;
       saveDistanceRecord(true);
       reportScore('page_hidden');
       releaseDriveInputs();
@@ -3389,8 +4019,7 @@
     camera.fov = getDrivingFieldOfView(portrait);
     camera.zoom = touchLayout.matches ? 0.52 : 1;
     camera.updateProjectionMatrix();
-    renderer.setSize(width, screenHeight, false);
-    tireDustMaterial.uniforms.viewportHeight.value = renderer.domElement.height;
+    applyGraphicsBudget();
   }
   new ResizeObserver(resizeGameViewport).observe(game);
   touchLayout.addEventListener('change', resizeGameViewport);
@@ -3424,6 +4053,9 @@
   }
 
   function resetRun() {
+    lastSunShadow = -Infinity;
+    if (frameEffects) frameEffects.historyReady = false;
+    if (dockReflection) dockReflection.lastDraw = -Infinity;
     saveDistanceRecord(true);
     reportRunEnd('restart');
     const moveFocus = state.result || document.activeElement === getGameElement('reset');
@@ -3879,9 +4511,12 @@
     fill.target.position.set(x, y, center);
     updateLunarLighting(x, center, phase, darkness, eclipse);
     updateDustStorm(x, seconds, darkness, eclipse);
+    updateVolumetricLighting(x);
     updateDrivingCamera(x, y, center, dt, eclipse);
     updateDustParticles(dt);
-    renderer.render(scene, camera);
+    updateDockReflection(seconds);
+    scheduleSunShadow(seconds);
+    drawWithFrameEffects(dt, darkness, eclipse);
   }
 
   renderer.domElement.addEventListener('webglcontextlost', (event) => {
@@ -3893,6 +4528,13 @@
     setHudMessage('Graphics interrupted. Waiting for the scene to recover.');
   });
   renderer.domElement.addEventListener('webglcontextrestored', () => {
+    lastSunShadow = -Infinity;
+    if (frameEffects) {
+      frameEffects.historyReady = false;
+      if (dockReflection) dockReflection.lastDraw = -Infinity;
+      const panorama = skyMaterial.uniforms.panorama.value;
+      if (panorama) buildSkyProbe(panorama);
+    }
     running = true;
     setDriveControlsDisabled(false);
     setHudMessage('Graphics restored. Hold to continue.');
@@ -3906,9 +4548,11 @@
    * @param {number} now - Animation clock in milliseconds.
    */
   function animateFrame(now) {
-    let dt = THREE.MathUtils.clamp((now - previous) / 1000, 0, 0.15);
+    const elapsedMs = now - previous;
+    let dt = THREE.MathUtils.clamp(elapsedMs / 1000, 0, 0.15);
     previous = now;
     if (running && !document.hidden) {
+      updateGraphicsBudget(now, elapsedMs);
       const drawDelta = dt;
       while (dt > 0 && !state.result) {
         const tick = Math.min(dt, 1 / 120);
